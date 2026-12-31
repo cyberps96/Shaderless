@@ -188,13 +188,8 @@ public class SteamLinuxSource : IGameSource
 
                                 var (engine, estimatedShaders) = GameEngineDetector.Detect(gamePath);
 
-                                // Locate banner artwork
-                                string banner = Path.Combine(steamRoot, "appcache", "librarycache", $"{appId}_library_600x900.jpg");
-                                if (!File.Exists(banner))
-                                {
-                                    banner = Path.Combine(steamRoot, "appcache", "librarycache", $"{appId}_header.jpg");
-                                    if (!File.Exists(banner)) banner = string.Empty;
-                                }
+                                // Locate local Steam librarycache artwork (modern <appId>/<hash>/ layout + legacy flat layout)
+                                var (banner, hero) = ResolveSteamArtwork(steamRoot, appId);
 
                                 string gameId = isFlatpak ? $"flatpak_{appId}" : appId;
 
@@ -205,13 +200,14 @@ public class SteamLinuxSource : IGameSource
                                     InstallPath: gamePath,
                                     ExecutablePath: exe,
                                     PrefixPath: string.IsNullOrEmpty(prefixPath) ? null : prefixPath,
-                                    BannerPath: string.IsNullOrEmpty(banner) ? null : banner,
+                                    BannerPath: banner,
                                     Engine: engine,
                                     State: CacheState.NeedsCompilation,
                                     TotalShadersEstimated: estimatedShaders,
                                     CompiledShadersCount: 0,
                                     LastCompiledAt: null,
-                                    IsFlatpak: isFlatpak
+                                    IsFlatpak: isFlatpak,
+                                    HeroPath: hero ?? banner
                                 ));
                             }
                             catch (Exception ex)
@@ -229,5 +225,80 @@ public class SteamLinuxSource : IGameSource
 
             return new SourceDiagnostic(GameSource.Steam, checkedPaths, discovered, skipped, topError);
         }, cancellationToken);
+    }
+
+    private static (string? BannerPath, string? HeroPath) ResolveSteamArtwork(string steamRoot, string appId)
+    {
+        string libCache = Path.Combine(steamRoot, "appcache", "librarycache");
+        string? banner = null;
+        string? hero = null;
+
+        try
+        {
+            string appCacheDir = Path.Combine(libCache, appId);
+            if (Directory.Exists(appCacheDir))
+            {
+                // Check direct files first, then hashed asset subdirectories
+                string[] bannerNames = ["library_header.jpg", "header.jpg", "library_600x900.jpg", "library_capsule.jpg"];
+                foreach (string name in bannerNames)
+                {
+                    string direct = Path.Combine(appCacheDir, name);
+                    if (File.Exists(direct)) { banner = direct; break; }
+                }
+
+                string directHero = Path.Combine(appCacheDir, "library_hero.jpg");
+                if (File.Exists(directHero)) hero = directHero;
+
+                if (banner == null || hero == null)
+                {
+                    foreach (string subDir in Directory.EnumerateDirectories(appCacheDir))
+                    {
+                        if (banner == null)
+                        {
+                            foreach (string name in bannerNames)
+                            {
+                                string candidate = Path.Combine(subDir, name);
+                                if (File.Exists(candidate))
+                                {
+                                    banner = candidate;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (hero == null)
+                        {
+                            string heroCandidate = Path.Combine(subDir, "library_hero.jpg");
+                            if (File.Exists(heroCandidate))
+                            {
+                                hero = heroCandidate;
+                            }
+                        }
+
+                        if (banner != null && hero != null) break;
+                    }
+                }
+            }
+
+            if (banner == null)
+            {
+                string legacyHeader = Path.Combine(libCache, $"{appId}_header.jpg");
+                string legacyCapsule = Path.Combine(libCache, $"{appId}_library_600x900.jpg");
+                if (File.Exists(legacyHeader)) banner = legacyHeader;
+                else if (File.Exists(legacyCapsule)) banner = legacyCapsule;
+            }
+
+            if (hero == null)
+            {
+                string legacyHero = Path.Combine(libCache, $"{appId}_library_hero.jpg");
+                if (File.Exists(legacyHero)) hero = legacyHero;
+            }
+        }
+        catch
+        {
+            // Ignore permission/IO quirks in optional artwork cache
+        }
+
+        return (banner, hero);
     }
 }

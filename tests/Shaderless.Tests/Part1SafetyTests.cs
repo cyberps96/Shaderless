@@ -1222,11 +1222,11 @@ public class Part1SafetyTests
             Task.FromResult(new DriverInfo(
                 GpuVendor.Nvidia, "Mock GPU", "NVIDIA", "615.00", "/tmp", 0, 0, 0, 0, 0, DriverCacheStatus.Healthy, null));
 
-        public Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null) =>
+        public Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null, string? installPath = null) =>
             Task.FromResult((50L * 1024 * 1024, 2, "/tmp/shadercache/" + gameId));
 
         public Task ClearCacheAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default, string? installPath = null) => Task.CompletedTask;
         public Task ClearAllCachesAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public string GetRecommendedEnvironmentVariables() => "";
     }
@@ -1234,6 +1234,11 @@ public class Part1SafetyTests
     [TestMethod]
     public async Task Issue3_HonestCachedStatus_SteamOwnShaderCacheWithoutShaderlessArtifacts_RemainsNeedsCompilation()
     {
+        string tempDataDir = Path.Combine(Path.GetTempPath(), "shaderless-issue3-data-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDataDir);
+        string? prevDataOverride = Shaderless.Core.AppPaths.TestDataDirOverride;
+        Shaderless.Core.AppPaths.TestDataDirOverride = tempDataDir;
+
         string uncompiledId = "test_uncompiled_wot_" + Guid.NewGuid().ToString("N");
         string compiledId = "test_compiled_sl_" + Guid.NewGuid().ToString("N");
 
@@ -1268,10 +1273,8 @@ public class Part1SafetyTests
         }
         finally
         {
-            string dir1 = Shaderless.Core.Games.RecorderManager.GameDir(uncompiledId);
-            string dir2 = Shaderless.Core.Games.RecorderManager.GameDir(compiledId);
-            try { if (Directory.Exists(dir1)) Directory.Delete(dir1, true); } catch { }
-            try { if (Directory.Exists(dir2)) Directory.Delete(dir2, true); } catch { }
+            Shaderless.Core.AppPaths.TestDataDirOverride = prevDataOverride;
+            try { if (Directory.Exists(tempDataDir)) Directory.Delete(tempDataDir, true); } catch { }
         }
     }
 
@@ -1279,6 +1282,11 @@ public class Part1SafetyTests
     public async Task Issue2_RealProtonWarmer_UnsupportedArchiveGame_CompilesRecordedD3D12PipelinesEndToEnd()
     {
         string root = Path.Combine(Path.GetTempPath(), "shaderless-kcd2-e2e-" + Guid.NewGuid().ToString("N"));
+        string tempDataDir = Path.Combine(root, "data");
+        Directory.CreateDirectory(tempDataDir);
+        string? prevDataOverride = Shaderless.Core.AppPaths.TestDataDirOverride;
+        Shaderless.Core.AppPaths.TestDataDirOverride = tempDataDir;
+
         string gameId = "flatpak_kcd2_e2e_" + Guid.NewGuid().ToString("N");
         string workDir = Path.Combine(Shaderless.Core.AppPaths.DataDir, "work", gameId);
         string recGameDir = Shaderless.Core.Games.RecorderManager.GameDir(gameId);
@@ -1316,11 +1324,11 @@ public class Part1SafetyTests
 
             var backend = await DriverDetector.DetectActiveBackendAsync();
             var gm = new Shaderless.Core.Games.GameManager(new Shaderless.Core.Games.IGameSource[] { new StaticGameSource(kcd2Game) });
-            var coordinator = new Shaderless.Core.Pipelines.ShaderCompilerCoordinator(gm, backend);
+            var offlineCoordinator = new Shaderless.Core.Pipelines.ShaderCompilerCoordinator(gm, new NonRebootingBackendWrapper(backend));
 
             // 1. Unrecorded unsupported-archive game must fail cleanly with actionable Record guidance (no crash, no fake Cached)
             var unrecordedSteps = new List<CompilationProgress>();
-            await foreach (var step in coordinator.CompileGameShadersAsync(kcd2Game))
+            await foreach (var step in offlineCoordinator.CompileGameShadersAsync(kcd2Game))
                 unrecordedSteps.Add(step);
 
             var unrecordedFinal = unrecordedSteps.Last();
@@ -1329,11 +1337,20 @@ public class Part1SafetyTests
             Assert.IsFalse(ProtonRunner.HasShaderlessCompiledArtifacts(kcd2Game));
 
             // 2. Run full GPU compilation end-to-end using self-contained synthetic D3D12 Compute PSOs (zero host recording dependency!)
+            var liveDriverInfo = await backend.GetDriverInfoAsync();
+            if (liveDriverInfo.RebootRequired)
+            {
+                Assert.Inconclusive($"[E2E] Skipping live Proton warmer run (host GPU driver pending reboot: {liveDriverInfo.RebootReason}).");
+                return;
+            }
+
             if (ProtonRunner.FindWarmerBinary() == null || ProtonRunner.FindProtonBinaryForGame(kcd2Game) == null)
             {
                 Assert.Inconclusive("[E2E] Skipping live Proton warmer run (no warmer binary or Proton runtime present on host).");
                 return;
             }
+
+            var coordinator = new Shaderless.Core.Pipelines.ShaderCompilerCoordinator(gm, backend);
 
             var (blobsByHash, chosenPsos) = BuildSyntheticD3D12ComputePsos(12);
             Assert.AreEqual(12, chosenPsos.Count);
@@ -1378,6 +1395,7 @@ public class Part1SafetyTests
         }
         finally
         {
+            Shaderless.Core.AppPaths.TestDataDirOverride = prevDataOverride;
             try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
             try { if (Directory.Exists(recGameDir)) Directory.Delete(recGameDir, true); } catch { }
@@ -1432,8 +1450,10 @@ public class Part1SafetyTests
     {
         byte[] bytes = File.ReadAllBytes(tocPath);
         Assert.IsTrue(ProtonRunner.IsNvdcHeader(bytes), $"Expected valid NVDC/CDVN header in {tocPath}");
+        int stride = ProtonRunner.GetNvdcTocEntryStride(bytes);
+        Assert.IsGreaterThan(0, stride);
         var list = new List<(ulong K0, ulong K1)>();
-        for (int pos = 32; pos + 24 <= bytes.Length; pos += 24)
+        for (int pos = 32; pos + stride <= bytes.Length; pos += stride)
         {
             list.Add((BitConverter.ToUInt64(bytes, pos), BitConverter.ToUInt64(bytes, pos + 8)));
         }
@@ -1829,6 +1849,13 @@ print(json.dumps({
         if (backend.Vendor != GpuVendor.Nvidia)
         {
             Assert.Inconclusive("[Issue1-E2E] Skipping NVIDIA live driver multi-part test on non-NVIDIA hardware.");
+            return;
+        }
+
+        var liveDriverInfo = await backend.GetDriverInfoAsync();
+        if (liveDriverInfo.RebootRequired)
+        {
+            Assert.Inconclusive($"[Issue1-E2E] Skipping live Proton multi-part test (host GPU driver pending reboot: {liveDriverInfo.RebootReason}).");
             return;
         }
 
@@ -3039,13 +3066,19 @@ print(us.user_settings.get("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", ""))
         IntPtr cctx,
         IntPtr cdict,
         int promoValue,
-        bool isD3d12DescriptorBuffer = true)
+        bool isD3d12DescriptorBuffer = true,
+        bool isRayTracing = false)
     {
+        string rtModelLine = isRayTracing
+            ? "  8a1b6d14085aac9b: 0x0000000010000000\n"
+            : "  8a1b6d14085aac9b: 0x0000000003000000\n";
+        int promoMask = isRayTracing ? 0 : 243;
         string text =
             $"NVDANVVMNVuc shader={k0:x16}\n" +
             $"  03105bcbd882737e: {promoValue}\n" +
-            $"  0ca619f0d20992cd: 243\n" +
-            $"  4b51426e5b24e765: {(isD3d12DescriptorBuffer ? "true" : "false")}\n";
+            $"  0ca619f0d20992cd: {promoMask}\n" +
+            $"  4b51426e5b24e765: {(isD3d12DescriptorBuffer ? "true" : "false")}\n" +
+            rtModelLine;
         byte[] uncompressed = System.Text.Encoding.ASCII.GetBytes(text);
         byte[] compBuf = new byte[uncompressed.Length + 512];
         nuint cLen = ZSTD_compress_usingCDict(cctx, compBuf, (nuint)compBuf.Length, uncompressed, (nuint)uncompressed.Length, cdict);
@@ -3215,6 +3248,147 @@ WINE REGISTRY Version 2
         }
         finally
         {
+            if (cctx != IntPtr.Zero) ZSTD_freeCCtx(cctx);
+            if (cdict != IntPtr.Zero) ZSTD_freeCDict(cdict);
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    [TestMethod]
+    public void NvidiaDescriptorPromotion_RayTracingDeltaNeverFalseTriggersNvPromoZero_AndMultiBatchNeverResetsBatch1()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-rt-nvpromo-" + Guid.NewGuid().ToString("N"));
+        string dataDir = Path.Combine(root, "data");
+        string steamRoot = Path.Combine(root, "Steam");
+        string relLeaf = Path.Combine("0ce6f6b7af2931dc61b40b11eb345732", "ca212eac8b1e670f");
+        string targetCache = Path.Combine(steamRoot, "steamapps", "shadercache", "2828710");
+        string vkd3dCache = Path.Combine(targetCache, "VKD3D_shader_cache");
+        string glCache = Path.Combine(targetCache, "nvidiav1", "GLCache");
+        string glLeaf = Path.Combine(glCache, relLeaf);
+        string compatData = Path.Combine(steamRoot, "steamapps", "compatdata", "2828710");
+        string compatPfx = Path.Combine(compatData, "pfx");
+        string gameDir = Path.Combine(steamRoot, "steamapps", "common", "Valor Mortis");
+        string workDir = Path.Combine(root, "work");
+
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(vkd3dCache);
+        Directory.CreateDirectory(glLeaf);
+        Directory.CreateDirectory(compatPfx);
+        Directory.CreateDirectory(gameDir);
+        Directory.CreateDirectory(workDir);
+
+        string? prevDataOverride = Shaderless.Core.AppPaths.TestDataDirOverride;
+        Shaderless.Core.AppPaths.TestDataDirOverride = dataDir;
+
+        const uint dictId = 0x3a428f8du;
+        var (dictBytes, cdict) = CreateRealFormattedZstdDictionary(dictId);
+        IntPtr cctx = ZSTD_createCCtx();
+
+        try
+        {
+            string exePath = Path.Combine(gameDir, "ValorMortis-Win64-Shipping.exe");
+            File.WriteAllBytes(exePath, new byte[64]);
+            File.WriteAllBytes(Path.Combine(workDir, "d3d12core.dll"), new byte[128]);
+            File.WriteAllText(Path.Combine(compatPfx, "system.reg"), "WINE REGISTRY Version 2\n");
+
+            var vmGame = MakeGame("2828710", GameSource.Steam, gameDir, exePath, compatPfx) with
+            {
+                Name = "Valor Mortis"
+            };
+
+            byte[] dictK0 = new byte[8];
+            dictK0[0] = 0x59;
+            var dictRecord = (BitConverter.ToUInt64(dictK0), BitConverter.ToUInt64("_NVDICT_"u8), dictBytes);
+
+            // Existing Shaderless merged cache (marked as owned via shaderless_runtime.stamp -> skipped as donor)
+            var mergedRecs = new List<(ulong, ulong, byte[])> { dictRecord };
+            for (ulong i = 1; i <= 10; i++)
+                mergedRecs.Add(MakeRealCompressedNvdcShaderRecord(i, 0x1000UL + i, cctx, cdict, promoValue: 127, isD3d12DescriptorBuffer: true, isRayTracing: false));
+            var (mergedBin, mergedToc) = BuildSyntheticCdvnCache(0x59, mergedRecs.ToArray());
+            string mergedBinPath = Path.Combine(glLeaf, "steamapp_merged_shader_cache.bin");
+            string mergedTocPath = Path.Combine(glLeaf, "steamapp_merged_shader_cache.toc");
+            string part1BinPath = Path.Combine(glLeaf, "shaderless_part1.bin");
+            string part1TocPath = Path.Combine(glLeaf, "shaderless_part1.toc");
+            File.WriteAllBytes(mergedBinPath, mergedBin);
+            File.WriteAllBytes(mergedTocPath, mergedToc);
+            File.WriteAllBytes(part1BinPath, mergedBin);
+            File.WriteAllBytes(part1TocPath, mergedToc);
+
+            // Part A1: Valor Mortis Session 11 reproduction — RT-heavy delta bucket (24 RT promo=0 + 6 Graphics promo=127)
+            var rtHeavyDelta = new List<(ulong, ulong, byte[])>();
+            for (ulong i = 1; i <= 24; i++)
+                rtHeavyDelta.Add(MakeRealCompressedNvdcShaderRecord(100 + i, 0x2000UL + i, cctx, cdict, promoValue: 0, isD3d12DescriptorBuffer: true, isRayTracing: true));
+            for (ulong i = 1; i <= 6; i++)
+                rtHeavyDelta.Add(MakeRealCompressedNvdcShaderRecord(200 + i, 0x3000UL + i, cctx, cdict, promoValue: 127, isD3d12DescriptorBuffer: true, isRayTracing: false));
+            var (deltaBin, deltaToc) = BuildSyntheticCdvnCache(0x59, rtHeavyDelta.ToArray());
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache0.bin"), deltaBin);
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache0.toc"), deltaToc);
+
+            Assert.IsFalse(
+                ProtonRunner.ShouldDisableNvidiaDescriptorPromotion(vmGame, glCache, new[] { glCache }, compatData),
+                "RT-heavy runtime delta (24 RT promo=0 + 6 Graphics promo=127) must NOT false-trigger __GL_0x9e7d4a=0.");
+
+            // Part A2: 100%-RT runtime delta bucket (16 RT promo=0, 0 Graphics) on non-EOS game must also remain false
+            var pureRtDelta = new List<(ulong, ulong, byte[])>();
+            for (ulong i = 1; i <= 16; i++)
+                pureRtDelta.Add(MakeRealCompressedNvdcShaderRecord(300 + i, 0x4000UL + i, cctx, cdict, promoValue: 0, isD3d12DescriptorBuffer: true, isRayTracing: true));
+            var (pureRtBin, pureRtToc) = BuildSyntheticCdvnCache(0x59, pureRtDelta.ToArray());
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache0.bin"), pureRtBin);
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache0.toc"), pureRtToc);
+
+            Assert.IsFalse(
+                ProtonRunner.ShouldDisableNvidiaDescriptorPromotion(vmGame, glCache, new[] { glCache }, compatData),
+                "Pure-RT runtime delta on a non-EOS game must NOT false-trigger __GL_0x9e7d4a=0.");
+
+            // Part B1: Incremental run when shaderless_runtime.stamp is missing must write stamp and preserve existing caches
+            string vkd3dFile = Path.Combine(vkd3dCache, "vkd3d-proton.ValorMortis-Win64-Shipping.exe.cache");
+            File.WriteAllBytes(vkd3dFile, new byte[256]);
+            string stampFile = Path.Combine(targetCache, "shaderless_runtime.stamp");
+            Assert.IsFalse(File.Exists(stampFile));
+
+            ProtonRunner.PrepareDriverCachesForWarmer(
+                targetCache, vkd3dCache, glCache, "/fake/proton", workDir,
+                isIncrementalRun: true, preserveExistingCache: false, disableNvidiaDescriptorPromotion: false,
+                allowCacheReset: true, resetGame: vmGame);
+            Assert.IsTrue(File.Exists(stampFile), "Missing stamp file should be written.");
+            Assert.IsTrue(File.Exists(mergedBinPath), "Incremental run with missing stamp must preserve steamapp_merged_shader_cache.bin.");
+            Assert.IsTrue(File.Exists(part1BinPath), "Incremental run with missing stamp must preserve shaderless_part1.bin.");
+            Assert.IsTrue(File.Exists(vkd3dFile), "Incremental run with missing stamp must preserve vkd3d-proton.cache.");
+
+            // Part B2: Batch 2..N (allowCacheReset: false) must NEVER wipe Batch 1's cache even if promo flag differs from stamp
+            ProtonRunner.PrepareDriverCachesForWarmer(
+                targetCache, vkd3dCache, glCache, "/fake/proton", workDir,
+                isIncrementalRun: true, preserveExistingCache: false, disableNvidiaDescriptorPromotion: true,
+                allowCacheReset: false, resetGame: vmGame);
+            Assert.IsTrue(File.Exists(mergedBinPath), "Batch 2..N (allowCacheReset=false) must NEVER delete Batch 1's GLCache.");
+            Assert.IsTrue(File.Exists(vkd3dFile), "Batch 2..N (allowCacheReset=false) must NEVER delete Batch 1's VKD3D cache.");
+
+            // Part B3: Clean full reset (allowCacheReset: true, isIncrementalRun: false, preserveExistingCache: false)
+            //          must wipe driver cache AND clear stale warmed-keys.txt / shaderless.warmed in lockstep!
+            Shaderless.Core.Games.RecorderManager.SaveWarmedKeys(
+                vmGame,
+                new[] { "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222" },
+                "620.73.04|/fake/proton",
+                prebuiltWarmedSnapshot: System.Text.Encoding.ASCII.GetBytes("SCSKWRM1\0\0\0\0"));
+            Assert.HasCount(2, Shaderless.Core.Games.RecorderManager.LoadWarmedKeys(vmGame.Id, "620.73.04|/fake/proton"));
+            Assert.IsTrue(File.Exists(Path.Combine(Shaderless.Core.Games.RecorderManager.GameDir(vmGame.Id), Shaderless.Engine.App.Recordings.WarmedFile)));
+
+            ProtonRunner.PrepareDriverCachesForWarmer(
+                targetCache, vkd3dCache, glCache, "/fake/proton", workDir,
+                isIncrementalRun: false, preserveExistingCache: false, disableNvidiaDescriptorPromotion: false,
+                allowCacheReset: true, resetGame: vmGame);
+            Assert.IsFalse(File.Exists(mergedBinPath), "Clean full reset must wipe old GLCache.");
+            Assert.IsFalse(File.Exists(vkd3dFile), "Clean full reset must wipe old VKD3D cache.");
+            Assert.IsEmpty(Shaderless.Core.Games.RecorderManager.LoadWarmedKeys(vmGame.Id, "620.73.04|/fake/proton"),
+                "Clean full reset must clear stale warmed-keys.txt in lockstep with the wiped driver cache.");
+            Assert.IsFalse(File.Exists(Path.Combine(Shaderless.Core.Games.RecorderManager.GameDir(vmGame.Id), Shaderless.Engine.App.Recordings.WarmedFile)),
+                "Clean full reset must clear stale shaderless.warmed in lockstep with the wiped driver cache.");
+        }
+        finally
+        {
+            Shaderless.Core.AppPaths.TestDataDirOverride = prevDataOverride;
             if (cctx != IntPtr.Zero) ZSTD_freeCCtx(cctx);
             if (cdict != IntPtr.Zero) ZSTD_freeCDict(cdict);
             try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
@@ -3514,11 +3688,11 @@ print(json.dumps({
             Task.FromResult(new DriverInfo(
                 GpuVendor.Nvidia, "Mock GPU", "NVIDIA", "615.00", "/tmp", 0, 0, 0, 0, 0, DriverCacheStatus.Healthy, null));
 
-        public Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null) =>
+        public Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null, string? installPath = null) =>
             Task.FromResult((bytesPerGame, bytesPerGame > 0 ? 2 : 0, "/tmp/shadercache/" + gameId));
 
         public Task ClearCacheAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default, string? installPath = null) => Task.CompletedTask;
         public Task ClearAllCachesAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public string GetRecommendedEnvironmentVariables() => "";
     }
@@ -4079,9 +4253,9 @@ print(json.dumps({
     }
 
     [TestMethod]
-    public void ReleaseVersion_Is030Beta()
+    public void ReleaseVersion_Is040Beta()
     {
-        Assert.AreEqual("0.3.0-beta", Shaderless.Core.AppPaths.Version);
+        Assert.AreEqual("0.4.0-beta", Shaderless.Core.AppPaths.Version);
     }
 
     [TestMethod]
@@ -4945,6 +5119,1263 @@ int main() {
             Shaderless.Core.AppPaths.TestDataDirOverride = prevDataOverride;
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
+    }
+
+    [TestMethod]
+    public async Task SteamSecondaryLibrary_ResolvesGameLibraryForShaderCache_CompatData_Stats_Clear_And_HealsStrandedPrimaryCache()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-steamlib2-" + Guid.NewGuid().ToString("N"));
+        string home = Path.Combine(root, "home");
+        string xdgData = Path.Combine(home, ".local", "share");
+        string primarySteam = Path.Combine(xdgData, "Steam");
+        string secondaryLib = Path.Combine(root, "mnt", "drive2", "SteamLibrary");
+        string gameInstall = Path.Combine(secondaryLib, "steamapps", "common", "PBZ");
+        string gameExe = Path.Combine(gameInstall, "PBZ.exe");
+        string secondaryPrefix = Path.Combine(secondaryLib, "steamapps", "compatdata", "4115450", "pfx");
+        string secondaryCache = Path.Combine(secondaryLib, "steamapps", "shadercache", "4115450");
+        string primaryCache = Path.Combine(primarySteam, "steamapps", "shadercache", "4115450");
+
+        Directory.CreateDirectory(Path.Combine(primarySteam, "steamapps", "shadercache"));
+        Directory.CreateDirectory(Path.Combine(secondaryLib, "steamapps", "shadercache"));
+        Directory.CreateDirectory(gameInstall);
+        Directory.CreateDirectory(secondaryPrefix);
+
+        try
+        {
+            File.WriteAllText(gameExe, "MZ");
+            string appManifest = Path.Combine(secondaryLib, "steamapps", "appmanifest_4115450.acf");
+            File.WriteAllText(appManifest, "\"AppState\"\n{\n\t\"appid\"\t\"4115450\"\n\t\"installdir\"\t\"PBZ\"\n}\n");
+            File.WriteAllText(
+                Path.Combine(primarySteam, "steamapps", "libraryfolders.vdf"),
+                "\"libraryfolders\"\n{\n" +
+                $"\t\"0\"\n\t{{\n\t\t\"path\"\t\"{primarySteam}\"\n\t\t\"apps\"\n\t\t{{\n\t\t}}\n\t}}\n" +
+                $"\t\"1\"\n\t{{\n\t\t\"path\"\t\"{secondaryLib}\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"4115450\"\t\"1000\"\n\t\t}}\n\t}}\n" +
+                "}\n");
+
+            // 1. Secondary library resolution (with PrefixPath null, with PrefixPath set, via appmanifest, and via libraryfolders.vdf)
+            Assert.AreEqual(
+                secondaryLib,
+                ProtonRunner.ResolveSteamLibraryRoot("4115450", gameInstall, prefixPath: null, homeDir: home, xdgDataHome: xdgData));
+            Assert.AreEqual(
+                secondaryCache,
+                ProtonRunner.GetSteamShaderCachePath("4115450", gameInstall, prefixPath: null, homeDir: home, xdgDataHome: xdgData));
+            Assert.AreEqual(
+                secondaryCache,
+                ProtonRunner.GetSteamShaderCachePath("4115450", gameInstall, prefixPath: secondaryPrefix, homeDir: home, xdgDataHome: xdgData));
+            Assert.AreEqual(
+                secondaryCache,
+                ProtonRunner.GetSteamShaderCachePath("4115450", installPath: null, prefixPath: null, homeDir: home, xdgDataHome: xdgData));
+
+            // Remove appmanifest to also exercise the libraryfolders.vdf "apps" map fallback, then restore it
+            File.Delete(appManifest);
+            Assert.AreEqual(
+                secondaryCache,
+                ProtonRunner.GetSteamShaderCachePath("4115450", installPath: null, prefixPath: null, homeDir: home, xdgDataHome: xdgData));
+            File.WriteAllText(appManifest, "\"AppState\"\n{\n\t\"appid\"\t\"4115450\"\n\t\"installdir\"\t\"PBZ\"\n}\n");
+
+            // ResolveSteamRoot stays pointed at the Steam client installation root, never the secondary library folder
+            Assert.AreNotEqual(
+                secondaryLib,
+                ProtonRunner.ResolveSteamRoot("4115450", gameInstall, secondaryPrefix));
+
+            // GetAllSteamShaderCacheRoots discovers both primary and secondary mounted libraries
+            var allCacheRoots = ProtonRunner.GetAllSteamShaderCacheRoots(home, xdgData);
+            Assert.Contains(Path.Combine(primarySteam, "steamapps", "shadercache"), allCacheRoots);
+            Assert.Contains(Path.Combine(secondaryLib, "steamapps", "shadercache"), allCacheRoots);
+
+            // 2. NvidiaBackend & MesaBackend stats + clear target <secondaryLib>/steamapps/shadercache/4115450 without touching primary
+            string primarySentinel = Path.Combine(primaryCache, "nvidiav1", "GLCache", "aa", "bb", "steamapp_merged_shader_cache.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(primarySentinel)!);
+            File.WriteAllBytes(primarySentinel, new byte[256]);
+
+            string secNvBin = Path.Combine(secondaryCache, "nvidiav1", "GLCache", "aa", "bb", "steamapp_merged_shader_cache.bin");
+            string secVkd3d = Path.Combine(secondaryCache, "VKD3D_shader_cache", "vkd3d-proton.PBZ.exe.cache");
+            string secFoz = Path.Combine(secondaryCache, "fozpipelinesv6", "steam_pipeline_cache.foz");
+            Directory.CreateDirectory(Path.GetDirectoryName(secNvBin)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(secVkd3d)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(secFoz)!);
+            File.WriteAllBytes(secNvBin, new byte[1024]);
+            File.WriteAllBytes(secVkd3d, new byte[512]);
+            File.WriteAllBytes(secFoz, new byte[128]);
+
+            var nvBackend = new NvidiaBackend();
+            var nvStats = await nvBackend.GetGameCacheStatsAsync("4115450", GameSource.Steam, prefixPath: null, installPath: gameInstall);
+            Assert.AreEqual(secondaryCache, nvStats.Path);
+            Assert.AreEqual(1536L, nvStats.Bytes);
+            Assert.AreEqual(2, nvStats.Files);
+
+            var mesaBackend = new MesaBackend(GpuVendor.Amd);
+            var mesaStats = await mesaBackend.GetGameCacheStatsAsync("4115450", GameSource.Steam, prefixPath: null, installPath: gameInstall);
+            Assert.AreEqual(secondaryCache, mesaStats.Path);
+            Assert.AreEqual(1536L, mesaStats.Bytes);
+            Assert.AreEqual(2, mesaStats.Files);
+
+            await nvBackend.ClearGameCacheAsync("4115450", GameSource.Steam, prefixPath: null, installPath: gameInstall);
+            Assert.IsFalse(File.Exists(secNvBin), "NvidiaBackend clear must delete secondary library NVIDIA cache.");
+            Assert.IsFalse(File.Exists(secVkd3d), "NvidiaBackend clear must delete secondary library VKD3D cache.");
+            Assert.IsTrue(File.Exists(secFoz), "NvidiaBackend clear must preserve Steam fozpipelinesv6.");
+            Assert.IsTrue(File.Exists(primarySentinel), "NvidiaBackend clear must NOT touch primary Steam library.");
+
+            string secMesaFoz = Path.Combine(secondaryCache, "mesa_shader_cache_sf", "foz_cache.foz");
+            Directory.CreateDirectory(Path.GetDirectoryName(secMesaFoz)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(secVkd3d)!);
+            File.WriteAllBytes(secMesaFoz, new byte[768]);
+            File.WriteAllBytes(secVkd3d, new byte[512]);
+
+            await mesaBackend.ClearGameCacheAsync("4115450", GameSource.Steam, prefixPath: null, installPath: gameInstall);
+            Assert.IsFalse(File.Exists(secMesaFoz), "MesaBackend clear must delete secondary library Mesa cache.");
+            Assert.IsFalse(File.Exists(secVkd3d), "MesaBackend clear must delete secondary library VKD3D cache.");
+            Assert.IsTrue(File.Exists(secFoz), "MesaBackend clear must preserve Steam fozpipelinesv6.");
+            Assert.IsTrue(File.Exists(primarySentinel), "MesaBackend clear must NOT touch primary Steam library.");
+
+            // 3. Stranded v0.3.0-beta primary cache detection & safe healing
+            File.Delete(primarySentinel);
+            string primaryStamp = Path.Combine(primaryCache, "shaderless_runtime.stamp");
+            string primaryLeaf = Path.Combine(primaryCache, "nvidiav1", "GLCache", "3d91cd37", "423c3a95");
+            string primaryMergedBin = Path.Combine(primaryLeaf, "steamapp_merged_shader_cache.bin");
+            string primaryMergedToc = Path.Combine(primaryLeaf, "steamapp_merged_shader_cache.toc");
+            string primaryPart1Bin = Path.Combine(primaryLeaf, "shaderless_part1.bin");
+            string primaryPart1Toc = Path.Combine(primaryLeaf, "shaderless_part1.toc");
+            string primarySteamRoBin = Path.Combine(primaryLeaf, "steam_shader_cache.bin");
+            string primaryVkd3d = Path.Combine(primaryCache, "VKD3D_shader_cache", "vkd3d-proton.PBZ.exe.cache");
+            string primaryFoz = Path.Combine(primaryCache, "fozpipelinesv6", "steam_pipeline_cache.foz");
+
+            Directory.CreateDirectory(primaryLeaf);
+            Directory.CreateDirectory(Path.GetDirectoryName(primaryVkd3d)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(primaryFoz)!);
+            File.WriteAllText(primaryStamp, "/proton|1234|595.45.04");
+            File.WriteAllBytes(primaryMergedBin, new byte[512]);
+            File.WriteAllBytes(primaryMergedToc, new byte[64]);
+            File.WriteAllBytes(primaryPart1Bin, new byte[512]);
+            File.WriteAllBytes(primaryPart1Toc, new byte[64]);
+            File.WriteAllBytes(primarySteamRoBin, new byte[512]);
+            File.WriteAllBytes(primaryVkd3d, new byte[512]);
+            File.WriteAllBytes(primaryFoz, new byte[256]);
+
+            // Secondary library only has an uncompiled runtime cache (no shaderless_runtime.stamp)
+            string secRuntimeBin = Path.Combine(secondaryCache, "nvidiav1", "GLCache", "3d91cd37", "423c3a95", "steamapp_shader_cache0.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(secRuntimeBin)!);
+            File.WriteAllBytes(secRuntimeBin, new byte[256]);
+
+            string gameDataDir = Shaderless.Core.Games.RecorderManager.GameDir("4115450");
+            Directory.CreateDirectory(gameDataDir);
+            string warmedKeysPath = Shaderless.Core.Games.RecorderManager.WarmedKeysPath("4115450");
+            string recordingDbPath = Path.Combine(gameDataDir, "recording.db");
+            File.WriteAllText(warmedKeysPath, "deadbeef\n");
+            File.WriteAllBytes(recordingDbPath, new byte[] { 1, 2, 3, 4 });
+
+            var game = MakeGame("4115450", GameSource.Steam, gameInstall, gameExe, prefixPath: null);
+
+            Assert.IsFalse(
+                ProtonRunner.HasShaderlessCompiledArtifacts(game, steamRoot: null, homeDir: home, xdgDataHome: xdgData),
+                "Must not treat a stranded primary-library stamp + warmed-keys.txt as compiled in the secondary library.");
+
+            bool cleaned = ProtonRunner.CleanupStrandedWrongLibrarySteamCache(game, homeDir: home, xdgDataHome: xdgData);
+            Assert.IsTrue(cleaned, "CleanupStrandedWrongLibrarySteamCache must detect and clean stranded primary artifacts.");
+            Assert.IsFalse(File.Exists(primaryStamp));
+            Assert.IsFalse(File.Exists(primaryMergedBin));
+            Assert.IsFalse(File.Exists(primaryMergedToc));
+            Assert.IsFalse(File.Exists(primaryPart1Bin));
+            Assert.IsFalse(File.Exists(primaryPart1Toc));
+            Assert.IsFalse(File.Exists(primaryVkd3d));
+            Assert.IsFalse(File.Exists(warmedKeysPath), "Stale warmed-keys.txt must be cleared so recompile runs full.");
+
+            Assert.IsTrue(File.Exists(recordingDbPath), "User recording.db must be preserved during stranded-cache healing.");
+            Assert.IsTrue(File.Exists(primaryFoz), "Steam fozpipelinesv6 must be preserved.");
+            Assert.IsTrue(File.Exists(primarySteamRoBin), "Steam steam_shader_cache.bin must be preserved.");
+            Assert.IsTrue(File.Exists(secRuntimeBin), "Secondary library runtime cache must be preserved.");
+
+            Assert.IsFalse(
+                ProtonRunner.CleanupStrandedWrongLibrarySteamCache(game, homeDir: home, xdgDataHome: xdgData),
+                "Second call after cleanup must be a no-op.");
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    [TestMethod]
+    public void NvidiaMultiLeafGlCache_RetainsShaderlessPartsWhenTinyHelperLeafIsNewer_InCSharpAndPythonUserSettings()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-multileaf-" + Guid.NewGuid().ToString("N"));
+        string shaderCacheDir = Path.Combine(root, "shadercache", "4115450");
+        string glCache = Path.Combine(shaderCacheDir, "nvidiav1", "GLCache");
+        string relLeafA = Path.Combine("3d91cd379c3f869aec159a825aabc70c", "423c3a951b23296b");
+        string relLeafB = Path.Combine("bd3e0000000000000000000000000000", "423c3a951b23296b");
+        string leafA = Path.Combine(glCache, relLeafA);
+        string leafB = Path.Combine(glCache, relLeafB);
+        string targetGlCache = Path.Combine(root, "target_glcache");
+        string targetLeafB = Path.Combine(targetGlCache, relLeafB);
+
+        Directory.CreateDirectory(leafA);
+        Directory.CreateDirectory(leafB);
+        Directory.CreateDirectory(targetLeafB);
+
+        try
+        {
+            const uint primaryVulkanDict = 0x2964A23Du;
+            const uint conflictSteamDict = 0x11111111u;
+            const uint tinyHelperDict = 0x33333333u;
+
+            // Leaf A (primary Vulkan leaf, older mtime T): larger Shaderless caches + conflicting steam_shader_cache
+            var (mergedBinA, mergedTocA) = BuildSyntheticCdvnCache(
+                0x59,
+                MakeNvdictRecord(0x59, primaryVulkanDict, payloadBytes: 2048),
+                MakeZstdShaderRecord(10, 100, primaryVulkanDict, payloadBytes: 1024));
+            var (part1BinA, part1TocA) = BuildSyntheticCdvnCache(
+                0x59,
+                MakeZstdShaderRecord(20, 200, primaryVulkanDict, payloadBytes: 1024));
+            var (part2BinA, part2TocA) = BuildSyntheticCdvnCache(
+                0x59,
+                MakeZstdShaderRecord(30, 300, primaryVulkanDict, singleSegment: true, payloadBytes: 1024));
+            var (steamRoBinA, steamRoTocA) = BuildSyntheticCdvnCache(
+                0x59,
+                MakeNvdictRecord(0x59, conflictSteamDict, payloadBytes: 256),
+                MakeZstdShaderRecord(40, 400, conflictSteamDict, payloadBytes: 256));
+
+            string[] leafAFiles =
+            [
+                Path.Combine(leafA, "steamapp_merged_shader_cache.bin"),
+                Path.Combine(leafA, "steamapp_merged_shader_cache.toc"),
+                Path.Combine(leafA, "shaderless_part1.bin"),
+                Path.Combine(leafA, "shaderless_part1.toc"),
+                Path.Combine(leafA, "shaderless_part2.bin"),
+                Path.Combine(leafA, "shaderless_part2.toc"),
+                Path.Combine(leafA, "steam_shader_cache.bin"),
+                Path.Combine(leafA, "steam_shader_cache.toc")
+            ];
+            File.WriteAllBytes(leafAFiles[0], mergedBinA);
+            File.WriteAllBytes(leafAFiles[1], mergedTocA);
+            File.WriteAllBytes(leafAFiles[2], part1BinA);
+            File.WriteAllBytes(leafAFiles[3], part1TocA);
+            File.WriteAllBytes(leafAFiles[4], part2BinA);
+            File.WriteAllBytes(leafAFiles[5], part2TocA);
+            File.WriteAllBytes(leafAFiles[6], steamRoBinA);
+            File.WriteAllBytes(leafAFiles[7], steamRoTocA);
+
+            // Leaf B (tiny post-exit helper leaf, newer mtime T + 10s, NO shaderless_part*)
+            var (mergedBinB, mergedTocB) = BuildSyntheticCdvnCache(
+                0x59,
+                MakeNvdictRecord(0x59, tinyHelperDict, payloadBytes: 128),
+                MakeZstdShaderRecord(90, 900, tinyHelperDict, payloadBytes: 128));
+            string leafBMergedBin = Path.Combine(leafB, "steamapp_merged_shader_cache.bin");
+            string leafBMergedToc = Path.Combine(leafB, "steamapp_merged_shader_cache.toc");
+            File.WriteAllBytes(leafBMergedBin, mergedBinB);
+            File.WriteAllBytes(leafBMergedToc, mergedTocB);
+
+            DateTime tOld = DateTime.UtcNow.AddSeconds(-30);
+            DateTime tNew = tOld.AddSeconds(10);
+            foreach (var f in leafAFiles)
+                File.SetLastWriteTimeUtc(f, tOld);
+            File.SetLastWriteTimeUtc(leafBMergedBin, tNew);
+            File.SetLastWriteTimeUtc(leafBMergedToc, tNew);
+
+            // 1. C# BuildNvidiaReadOnlyAppNames retains shaderless_part1 & part2 and filters conflicting steam_shader_cache
+            string csRo = ProtonRunner.BuildNvidiaReadOnlyAppNames(glCache);
+            Assert.AreEqual("steamapp_merged_shader_cache;shaderless_part1;shaderless_part2", csRo);
+
+            // 2. Python user_settings.py v9 produces identical multi-leaf RO list under Steam's STEAM_COMPAT_SHADER_PATH
+            string script = ProtonRunner.BuildProtonUserSettingsScript(new AppSettings(MaxCacheSizeGb: 25));
+            Assert.Contains("shaderless-glcache-merge-v9", script);
+
+            string protonDir = Path.Combine(root, "GE-Proton");
+            Directory.CreateDirectory(protonDir);
+            File.WriteAllText(Path.Combine(protonDir, "user_settings.py"), script);
+
+            string harnessPy = Path.Combine(root, "run_steam_proton.py");
+            File.WriteAllText(harnessPy, """
+import sys, json
+sys.path.insert(0, sys.argv[1])
+import user_settings as us
+print(json.dumps({
+    "ro_names": us.user_settings.get("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"),
+}))
+""");
+
+            var psi = new System.Diagnostics.ProcessStartInfo("python3")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(harnessPy);
+            psi.ArgumentList.Add(protonDir);
+            psi.Environment["STEAM_COMPAT_SHADER_PATH"] = shaderCacheDir;
+            psi.Environment.Remove("__GL_SHADER_DISK_CACHE_PATH");
+            psi.Environment.Remove("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME");
+
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            string stdout = proc.StandardOutput.ReadToEnd().Trim();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(10_000);
+            Assert.AreEqual(0, proc.ExitCode, $"python3 harness failed: {stderr}");
+
+            using var doc = System.Text.Json.JsonDocument.Parse(stdout);
+            Assert.AreEqual(
+                "steamapp_merged_shader_cache;shaderless_part1;shaderless_part2",
+                doc.RootElement.GetProperty("ro_names").GetString());
+
+            // 3. CaptureNvidiaDictionarySeed prioritizes large Leaf A (0x2964A23D) over newer tiny Leaf B (0x33333333),
+            //    and ApplyNvidiaDictionarySeed seeds Leaf A even when Leaf B already has its own _NVDICT_ in targetGlCache
+            var bestSeed = ProtonRunner.CaptureNvidiaDictionarySeed(new[] { glCache });
+            Assert.IsNotNull(bestSeed);
+            Assert.AreEqual(primaryVulkanDict, bestSeed.DictId);
+            Assert.AreEqual(relLeafA, bestSeed.RelativeLeafDir);
+
+            var allSeeds = ProtonRunner.CaptureNvidiaDictionarySeeds(new[] { glCache });
+            Assert.HasCount(2, allSeeds);
+            Assert.AreEqual(primaryVulkanDict, allSeeds[0].DictId);
+            Assert.AreEqual(tinyHelperDict, allSeeds[1].DictId);
+
+            // Pre-populate targetGlCache's Leaf B with its own _NVDICT_
+            File.WriteAllBytes(Path.Combine(targetLeafB, "steamapp_merged_shader_cache.bin"), mergedBinB);
+            File.WriteAllBytes(Path.Combine(targetLeafB, "steamapp_merged_shader_cache.toc"), mergedTocB);
+
+            Assert.IsTrue(
+                ProtonRunner.ApplyNvidiaDictionarySeed(targetGlCache, bestSeed),
+                "Seeding Leaf A must NOT be blocked by Leaf B already having an _NVDICT_.");
+
+            string seededBinA = Path.Combine(targetGlCache, relLeafA, "steamapp_merged_shader_cache.bin");
+            string seededTocA = Path.Combine(targetGlCache, relLeafA, "steamapp_merged_shader_cache.toc");
+            Assert.IsTrue(File.Exists(seededBinA));
+            Assert.IsTrue(File.Exists(seededTocA));
+            Assert.AreEqual(primaryVulkanDict, ProtonRunner.TryGetNvidiaCacheDictId(seededBinA, seededTocA));
+
+            Assert.IsFalse(
+                ProtonRunner.ApplyNvidiaDictionarySeed(targetGlCache, bestSeed),
+                "Re-applying seed to Leaf A once it already has an _NVDICT_ must return false.");
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    private static byte[] BuildSyntheticDxbcContainer(params (string FourCc, byte[] Payload)[] chunks)
+    {
+        int headerSize = 32 + 4 * chunks.Length;
+        int totalSize = headerSize + chunks.Sum(c => 8 + c.Payload.Length);
+        byte[] buf = new byte[totalSize];
+        "DXBC"u8.CopyTo(buf.AsSpan(0, 4));
+        BitConverter.TryWriteBytes(buf.AsSpan(20, 4), 1u);
+        BitConverter.TryWriteBytes(buf.AsSpan(24, 4), (uint)totalSize);
+        BitConverter.TryWriteBytes(buf.AsSpan(28, 4), (uint)chunks.Length);
+
+        int cursor = headerSize;
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            BitConverter.TryWriteBytes(buf.AsSpan(32 + 4 * i, 4), (uint)cursor);
+            System.Text.Encoding.ASCII.GetBytes(chunks[i].FourCc).CopyTo(buf, cursor);
+            BitConverter.TryWriteBytes(buf.AsSpan(cursor + 4, 4), (uint)chunks[i].Payload.Length);
+            chunks[i].Payload.CopyTo(buf, cursor + 8);
+            cursor += 8 + chunks[i].Payload.Length;
+        }
+        return buf;
+    }
+
+    private static byte[] BuildSyntheticDcx(string codecFourCc, int uncompressedSize, byte[] compressedPayload)
+    {
+        byte[] dcx = new byte[0x4C + compressedPayload.Length];
+        "DCX\0"u8.CopyTo(dcx.AsSpan(0x00, 4));
+        "DCS\0"u8.CopyTo(dcx.AsSpan(0x18, 4));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(dcx.AsSpan(0x1C, 4), (uint)uncompressedSize);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(dcx.AsSpan(0x20, 4), (uint)compressedPayload.Length);
+        "DCP\0"u8.CopyTo(dcx.AsSpan(0x24, 4));
+        System.Text.Encoding.ASCII.GetBytes(codecFourCc).CopyTo(dcx, 0x28);
+        "DCA\0"u8.CopyTo(dcx.AsSpan(0x44, 4));
+        compressedPayload.CopyTo(dcx, 0x4C);
+        return dcx;
+    }
+
+    private static byte[] BuildSyntheticDfltDcx(byte[] rawPayload)
+    {
+        using var ms = new MemoryStream();
+        using (var zlib = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(rawPayload, 0, rawPayload.Length);
+        }
+        return BuildSyntheticDcx("DFLT", rawPayload.Length, ms.ToArray());
+    }
+
+    private static byte[] BuildSyntheticBnd4SingleFile(string entryName, byte[] entryPayload)
+    {
+        byte[] nameBytes = System.Text.Encoding.Latin1.GetBytes(entryName + "\0");
+        const int headerSize = 24;
+        const int nameOffset = 0x40 + headerSize;
+        int payloadOffset = nameOffset + nameBytes.Length;
+        byte[] bnd = new byte[payloadOffset + entryPayload.Length];
+
+        "BND4"u8.CopyTo(bnd.AsSpan(0, 4));
+        bnd[9] = 0; // little-endian
+        bnd[10] = 0; // bitBigEndian = true
+        BitConverter.TryWriteBytes(bnd.AsSpan(0x0C, 4), 1); // count = 1
+        BitConverter.TryWriteBytes(bnd.AsSpan(0x20, 8), (long)headerSize);
+        bnd[0x30] = 0; // ASCII/Latin1 names
+        bnd[0x31] = 0x04; // format: has names, 32-bit offsets, no ids, no per-entry compression
+
+        bnd[0x40] = 0x00; // flags (bit 0 clear = uncompressed)
+        BitConverter.TryWriteBytes(bnd.AsSpan(0x48, 8), (long)entryPayload.Length);
+        BitConverter.TryWriteBytes(bnd.AsSpan(0x50, 4), (uint)payloadOffset);
+        BitConverter.TryWriteBytes(bnd.AsSpan(0x54, 4), (uint)nameOffset);
+
+        nameBytes.CopyTo(bnd, nameOffset);
+        entryPayload.CopyTo(bnd, payloadOffset);
+        return bnd;
+    }
+
+    [TestMethod]
+    public void Issue13_FromSoftwareNightreignLinuxCaseAndKraken_DetectsIndexesReadsShadersAndPreservesEacSafety()
+    {
+        // 1. Verify native Linux Oodle Kraken decompression through FromSoft.Souls.Dcx("KRAK")
+        Shaderless.Core.Codecs.NativeCodecs.EnsureInitialized();
+        if (OperatingSystem.IsLinux() &&
+            System.Runtime.Intrinsics.X86.Avx2.IsSupported &&
+            System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+        {
+            byte[] expectedPlain = System.Text.Encoding.UTF8.GetBytes(
+                string.Concat(Enumerable.Repeat("DXBC_SHADERLESS_OODLE_NATIVE_LINUX_TEST_BLOCK_0123456789ABCDEF_", 32)));
+            byte[] krakenBlock = Convert.FromHexString(
+                "8c0600006088005e445842435f53484100003f4445524c4553535f4f4f445f4e41544956455f4c494e55585f544553545f424c4f434b5f303132333435363738394142434445465f4458394142434445465f0000030303fc000001070000030829ff30d8a040");
+            byte[] krakDcx = BuildSyntheticDcx("KRAK", expectedPlain.Length, krakenBlock);
+            byte[] decompressed = Shaderless.Engine.FromSoft.Souls.Dcx(krakDcx);
+            CollectionAssert.AreEqual(expectedPlain, decompressed);
+        }
+
+        // 2. Synthetic case-mismatched ELDEN RING NIGHTREIGN Linux layout (game/NIGHTREIGN.exe + data0.bhd/data0.bdt + EAC)
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-nightreign-" + Guid.NewGuid().ToString("N"));
+        string installDir = Path.Combine(root, "ELDEN RING NIGHTREIGN");
+        string gameSubDir = Path.Combine(installDir, "game");
+        string eacDir = Path.Combine(gameSubDir, "EasyAntiCheat");
+        Directory.CreateDirectory(eacDir);
+
+        try
+        {
+            string exePath = Path.Combine(gameSubDir, "NIGHTREIGN.exe");
+            string startProtectedPath = Path.Combine(gameSubDir, "start_protected_game.exe");
+            string eacSetupPath = Path.Combine(eacDir, "EasyAntiCheat_EOS_Setup.exe");
+            File.WriteAllBytes(startProtectedPath, new byte[4096]);
+            File.WriteAllBytes(eacSetupPath, new byte[4096]);
+
+            // Build valid DXIL cs_6_0 + RTS0 v1.0 shader container inside BND4 -> DCX(DFLT)
+            byte[] dxilPart = new byte[8];
+            BitConverter.TryWriteBytes(dxilPart.AsSpan(0, 4), (5u << 16) | 0x60u); // cs_6_0
+            BitConverter.TryWriteBytes(dxilPart.AsSpan(4, 4), 2u);
+            byte[] rts0Part = new byte[24];
+            BitConverter.TryWriteBytes(rts0Part.AsSpan(0, 4), 1u);  // version 1.0
+            BitConverter.TryWriteBytes(rts0Part.AsSpan(4, 4), 0u);  // num params
+            BitConverter.TryWriteBytes(rts0Part.AsSpan(8, 4), 24u); // params offset
+            BitConverter.TryWriteBytes(rts0Part.AsSpan(12, 4), 0u); // num samplers
+            BitConverter.TryWriteBytes(rts0Part.AsSpan(16, 4), 24u);// samplers offset
+            BitConverter.TryWriteBytes(rts0Part.AsSpan(20, 4), 0u); // flags
+
+            byte[] dxilShader = BuildSyntheticDxbcContainer(("DXIL", dxilPart), ("RTS0", rts0Part));
+            byte[] bnd4 = BuildSyntheticBnd4SingleFile("cs_main.dxil", dxilShader);
+            byte[] shaderDcx = BuildSyntheticDfltDcx(bnd4);
+
+            // Build 64-bit BHD5 header (1 RSA block = 255 bytes plaintext -> 256 bytes ciphertext)
+            ulong nameHash = Shaderless.Engine.FromSoft.Souls.NameHash("/shader/gxshader.shaderbnd.dcx", hash64: true);
+            byte[] plainBhd = new byte[255];
+            "BHD5"u8.CopyTo(plainBhd.AsSpan(0, 4));
+            plainBhd[4] = 0xFF;
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x10, 8), 1L);    // 1 bucket
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x18, 8), 0x28L); // bucket table offset
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x28, 4), 1);     // bucket[0].count = 1
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x30, 8), 0x38L); // bucket[0].entries offset
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x38, 8), nameHash);
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x40, 4), shaderDcx.Length); // padded size
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x44, 4), shaderDcx.Length); // unpadded size
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x48, 8), 0L);               // offset in data0.bdt
+            BitConverter.TryWriteBytes(plainBhd.AsSpan(0x58, 8), 0L);               // no AES
+
+            // Generate 2048-bit RSA keypair, embed PKCS#1 public key PEM in NIGHTREIGN.exe, and encrypt data0.bhd
+            byte[] encryptedBhd = new byte[256];
+            using (var rsa = System.Security.Cryptography.RSA.Create(2048))
+            {
+                var priv = rsa.ExportParameters(includePrivateParameters: true);
+                var n = new System.Numerics.BigInteger(priv.Modulus!, isUnsigned: true, isBigEndian: true);
+                var d = new System.Numerics.BigInteger(priv.D!, isUnsigned: true, isBigEndian: true);
+                var m = new System.Numerics.BigInteger(plainBhd, isUnsigned: true, isBigEndian: true);
+                var c = System.Numerics.BigInteger.ModPow(m, d, n);
+                byte[] cBytes = c.ToByteArray(isUnsigned: true, isBigEndian: true);
+                Buffer.BlockCopy(cBytes, 0, encryptedBhd, 256 - cBytes.Length, cBytes.Length);
+
+                string pem = "-----BEGIN RSA PUBLIC KEY-----\n" +
+                             Convert.ToBase64String(rsa.ExportRSAPublicKey()) +
+                             "\n-----END RSA PUBLIC KEY-----\n";
+                byte[] exeBytes = new byte[72 * 1024];
+                System.Text.Encoding.ASCII.GetBytes(pem).CopyTo(exeBytes, 4096);
+                File.WriteAllBytes(exePath, exeBytes);
+            }
+
+            // Write lowercase data0.bhd and data0.bdt (the exact Linux case mismatch NIGHTREIGN hits!)
+            string lowerBhd = Path.Combine(gameSubDir, "data0.bhd");
+            string lowerBdt = Path.Combine(gameSubDir, "data0.bdt");
+            File.WriteAllBytes(lowerBhd, encryptedBhd);
+            File.WriteAllBytes(lowerBdt, shaderDcx);
+
+            var beforeInstallEntries = Directory.GetFileSystemEntries(installDir, "*", SearchOption.AllDirectories)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+
+            // Verify GameEngineDetector case-insensitive detection & start_protected_game.exe skipping
+            var (detectedEngine, _) = Shaderless.Core.Games.GameEngineDetector.Detect(installDir);
+            Assert.AreEqual(GameEngine.FromSoftware, detectedEngine);
+            Assert.AreEqual(exePath, Shaderless.Core.Games.GameEngineDetector.FindExecutable(installDir));
+            Assert.AreEqual(exePath, Shaderless.Core.Games.GameEngineDetector.ResolveRealGameExecutable(installDir, startProtectedPath));
+
+            var gameInfo = MakeGame("2622380", GameSource.Steam, installDir, startProtectedPath);
+            Assert.AreEqual(Shaderless.Engine.AntiCheat.EasyAntiCheat, Shaderless.Core.Games.RecorderManager.DetectAntiCheat(gameInfo));
+
+            // Verify GetGameBuildStamp counts .bhd and .bdt archives
+            string buildStamp = ProtonRunner.GetGameBuildStamp(gameInfo);
+            Assert.Contains("|2:", buildStamp);
+
+            // Verify LinuxFromSoftReader via CreateAllEngineReaders: Detect, Index, ReadShaders
+            string dataDir = Shaderless.Core.AppPaths.DataDir;
+            var reader = ShaderCompilerCoordinator.CreateAllEngineReaders(dataDir);
+            var scsGame = new Shaderless.Engine.Game("2622380", "ELDEN RING NIGHTREIGN", Shaderless.Engine.Store.Steam, installDir, startProtectedPath);
+
+            var engineInfo = reader.Detect(scsGame);
+            Assert.IsNotNull(engineInfo);
+            Assert.AreEqual(Shaderless.Engine.FromSoft.FromSoftReader.Family, engineInfo.Family);
+            Assert.IsNull(engineInfo.Unsupported, $"NIGHTREIGN must not fail with Unsupported: {engineInfo.Unsupported}");
+            Assert.AreEqual("DXIL+RTS0", engineInfo.Version);
+            Assert.AreEqual("D3D12", engineInfo.GraphicsApi);
+
+            var index = reader.Index(scsGame, engineInfo, null, CancellationToken.None);
+            Assert.HasCount(1, index.Shaders);
+            var shaderInfo = index.Shaders.Values.Single();
+            Assert.AreEqual(Shaderless.Engine.Stage.Compute, shaderInfo.Stage);
+            Assert.IsNotNull(shaderInfo.RootSignature);
+
+            var readBack = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            reader.ReadShaders(
+                scsGame,
+                engineInfo,
+                new HashSet<string>(StringComparer.Ordinal) { shaderInfo.Sha1, shaderInfo.RootSignature },
+                (sha, bytes) => readBack[sha] = bytes,
+                CancellationToken.None);
+            Assert.HasCount(2, readBack);
+            CollectionAssert.AreEqual(dxilShader, readBack[shaderInfo.Sha1]);
+            Assert.IsTrue(Shaderless.Engine.Carved.Dxbc.RootSignatureValid(readBack[shaderInfo.RootSignature]));
+
+            // Verify EvaluateReadiness marks NIGHTREIGN ready for static NVIDIA compilation (not blocked as unsupported)
+            var readiness = ShaderCompilerCoordinator.EvaluateReadiness(gameInfo, GpuVendor.Nvidia, recordedPsos: 0);
+            Assert.IsFalse(readiness.NeedsRecordingFirst, $"NIGHTREIGN static DXIL+RTS0 compile should be ready on NVIDIA: {readiness.ReadinessNote}");
+
+            // Anti-cheat safety: game install folder must be 100% untouched (zero symlinks or files added)
+            var afterInstallEntries = Directory.GetFileSystemEntries(installDir, "*", SearchOption.AllDirectories)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+            CollectionAssert.AreEqual(beforeInstallEntries, afterInstallEntries);
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    [TestMethod]
+    public void Issue13_FromSoftwareLooseShadersLinuxCase_NormalizesShaderDirAndDcxExtensions()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-dsr-case-" + Guid.NewGuid().ToString("N"));
+        string installDir = Path.Combine(root, "DARK SOULS REMASTERED");
+        string upperShaderDir = Path.Combine(installDir, "Shader");
+        Directory.CreateDirectory(upperShaderDir);
+
+        try
+        {
+            string lowerExe = Path.Combine(installDir, "darksoulsremastered.exe");
+            File.WriteAllBytes(lowerExe, new byte[72 * 1024]);
+
+            // Valid DXBC SM5.0 compute shader inside BND4 -> DCX(DFLT) with uppercase .DCX extension
+            byte[] shexPart = new byte[8];
+            BitConverter.TryWriteBytes(shexPart.AsSpan(0, 4), (5u << 16) | 0x50u); // cs_5_0
+            BitConverter.TryWriteBytes(shexPart.AsSpan(4, 4), 2u);
+            byte[] dxbcShader = BuildSyntheticDxbcContainer(("SHEX", shexPart));
+            byte[] bnd4 = BuildSyntheticBnd4SingleFile("cs_main.dxbc", dxbcShader);
+            byte[] shaderDcx = BuildSyntheticDfltDcx(bnd4);
+
+            string upperDcxPath = Path.Combine(upperShaderDir, "guishader.shaderbnd.DCX");
+            File.WriteAllBytes(upperDcxPath, shaderDcx);
+
+            var beforeEntries = Directory.GetFileSystemEntries(installDir, "*", SearchOption.AllDirectories)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+
+            var (detectedEngine, _) = Shaderless.Core.Games.GameEngineDetector.Detect(installDir);
+            Assert.AreEqual(GameEngine.FromSoftware, detectedEngine);
+            Assert.AreEqual(lowerExe, Shaderless.Core.Games.GameEngineDetector.FindExecutable(installDir));
+
+            var reader = ShaderCompilerCoordinator.CreateAllEngineReaders(Shaderless.Core.AppPaths.DataDir);
+            var scsGame = new Shaderless.Engine.Game("570940", "DARK SOULS: REMASTERED", Shaderless.Engine.Store.Steam, installDir, lowerExe);
+
+            var engineInfo = reader.Detect(scsGame);
+            Assert.IsNotNull(engineInfo);
+            Assert.AreEqual(Shaderless.Engine.FromSoft.FromSoftReader.Family, engineInfo.Family);
+            Assert.IsNull(engineInfo.Unsupported, $"Loose FromSoftware shaders must normalize Shader/*.DCX: {engineInfo.Unsupported}");
+            Assert.AreEqual("D3D11", engineInfo.GraphicsApi);
+
+            var index = reader.Index(scsGame, engineInfo, null, CancellationToken.None);
+            Assert.HasCount(1, index.Shaders);
+            string sha = index.Shaders.Keys.Single();
+
+            byte[]? streamed = null;
+            reader.ReadShaders(
+                scsGame,
+                engineInfo,
+                new HashSet<string>(StringComparer.Ordinal) { sha },
+                (_, bytes) => streamed = bytes,
+                CancellationToken.None);
+            Assert.IsNotNull(streamed);
+            CollectionAssert.AreEqual(dxbcShader, streamed);
+
+            var afterEntries = Directory.GetFileSystemEntries(installDir, "*", SearchOption.AllDirectories)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+            CollectionAssert.AreEqual(beforeEntries, afterEntries);
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    [TestMethod]
+    public void Issue12_ReShadeRenoDxRootSignatureRewrite_RecordsPostModificationRootSigAndAutoUpgradesOutdatedProxy()
+    {
+        if (!Shaderless.Core.Games.GameLauncher.HasCommandInPath("x86_64-w64-mingw32-g++") ||
+            !Shaderless.Core.Games.GameLauncher.HasCommandInPath("wine"))
+        {
+            return;
+        }
+
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-issue12-wine-" + Guid.NewGuid().ToString("N"));
+        string dataDir = Path.Combine(root, "data");
+        string gameDir = Path.Combine(root, "game");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(gameDir);
+
+        string? prevDataOverride = Shaderless.Core.AppPaths.TestDataDirOverride;
+        Shaderless.Core.AppPaths.TestDataDirOverride = dataDir;
+        try
+        {
+            // 1. Build mock_reshade_backend.dll (exports ONLY D3D12CreateDevice + SetRenoDxMode so our d3d12.dll
+            //    resolves and hooks Wine's real C:\windows\system32\d3d12.dll D3D12Serialize*RootSignature exports).
+            string backendCpp = Path.Combine(root, "mock_reshade_backend.cpp");
+            string backendDef = Path.Combine(root, "mock_reshade_backend.def");
+            string backendDll = Path.Combine(gameDir, "mock_reshade_backend.dll");
+
+            File.WriteAllText(backendDef, "LIBRARY mock_reshade_backend\nEXPORTS\n    D3D12CreateDevice\n    SetRenoDxMode\n");
+            File.WriteAllText(backendCpp, @"
+#define NOMINMAX
+#include <windows.h>
+#include <d3d12.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+
+static int g_mode = 0;
+
+static void* walk_pe_export(HMODULE mod, const char* target_name) {
+    if (!mod) return nullptr;
+    auto* base = (uint8_t*)mod;
+    auto* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    auto* nt = (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
+    auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + dir.VirtualAddress);
+    auto* names = (DWORD*)(base + exp->AddressOfNames);
+    auto* ords = (WORD*)(base + exp->AddressOfNameOrdinals);
+    auto* funcs = (DWORD*)(base + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        if (!strcmp((const char*)(base + names[i]), target_name)) {
+            return base + funcs[ords[i]];
+        }
+    }
+    return nullptr;
+}
+
+static bool write_blob_file(const char* name, ID3DBlob* blob) {
+    FILE* f = fopen(name, ""wb"");
+    if (!f) return false;
+    fwrite(blob->GetBufferPointer(), 1, blob->GetBufferSize(), f);
+    fclose(f);
+    return true;
+}
+
+struct DummyObj {
+    void** vtbl;
+    ULONG ref;
+};
+
+static HRESULT STDMETHODCALLTYPE Dummy_QI(DummyObj* self, REFIID, void** pp) {
+    if (!pp) return E_POINTER;
+    *pp = self;
+    ++self->ref;
+    return S_OK;
+}
+static ULONG STDMETHODCALLTYPE Dummy_AddRef(DummyObj* self) { return ++self->ref; }
+static ULONG STDMETHODCALLTYPE Dummy_Release(DummyObj* self) {
+    ULONG r = --self->ref;
+    if (r == 0) delete self;
+    return r;
+}
+static void* g_dummy_vtbl[4] = { (void*)&Dummy_QI, (void*)&Dummy_AddRef, (void*)&Dummy_Release, nullptr };
+
+static HRESULT STDMETHODCALLTYPE Dev_QI(DummyObj* self, REFIID riid, void** pp) {
+    if (!pp) return E_POINTER;
+    if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, __uuidof(ID3D12Device))) {
+        *pp = self;
+        ++self->ref;
+        return S_OK;
+    }
+    *pp = nullptr;
+    return E_NOINTERFACE;
+}
+static HRESULT STDMETHODCALLTYPE Dev_CreateGfx(DummyObj*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void** pp) {
+    if (!pp) return E_POINTER;
+    *pp = new DummyObj{ g_dummy_vtbl, 1 };
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE Dev_CreateCs(DummyObj*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void** pp) {
+    if (!pp) return E_POINTER;
+    *pp = new DummyObj{ g_dummy_vtbl, 1 };
+    return S_OK;
+}
+
+// Simulates ReShade's D3D12Device::CreateRootSignature wrapper invoked by our hk_rs via o_rs.
+static HRESULT STDMETHODCALLTYPE ReShade_CreateRootSignature(
+    DummyObj*, UINT, const void*, SIZE_T, REFIID, void** pp) {
+    if (!pp) return E_POINTER;
+
+    if (g_mode == 1) {
+        // ReShade + RenoDX path: re-serialize v1.1 root signature (b0,s0 + injected b13,s50)
+        // via GetProcAddress(GetModuleHandleW(L""d3d12.dll""), ""D3D12SerializeVersionedRootSignature"").
+        HMODULE d3d = GetModuleHandleW(L""d3d12.dll"");
+        using PFN_SerVer = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+        auto fn = (PFN_SerVer)GetProcAddress(d3d, ""D3D12SerializeVersionedRootSignature"");
+        if (!fn) return E_FAIL;
+
+        D3D12_ROOT_PARAMETER1 params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].Descriptor.RegisterSpace = 0;
+        params[0].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[1].Descriptor.ShaderRegister = 13;
+        params[1].Descriptor.RegisterSpace = 50;
+        params[1].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vdesc = {};
+        vdesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        vdesc.Desc_1_1.NumParameters = 2;
+        vdesc.Desc_1_1.pParameters = params;
+        vdesc.Desc_1_1.NumStaticSamplers = 0;
+        vdesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* err = nullptr;
+        HRESULT hr = fn(&vdesc, &blob, &err);
+        if (err) err->Release();
+        if (FAILED(hr) || !blob) return E_FAIL;
+        bool wrote = write_blob_file(""expected_v11.bin"", blob);
+        blob->Release();
+        if (!wrote) return E_FAIL;
+    } else if (g_mode == 2) {
+        // Direct system32\d3d12.dll PE Export Address Table path (D3D12SerializeRootSignature v1.0).
+        wchar_t sys_path[MAX_PATH];
+        GetSystemDirectoryW(sys_path, MAX_PATH);
+        wcscat(sys_path, L""\\d3d12.dll"");
+        HMODULE sys_d3d = GetModuleHandleW(sys_path);
+        if (!sys_d3d) sys_d3d = LoadLibraryW(sys_path);
+        using PFN_Ser10 = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+        auto fn = (PFN_Ser10)walk_pe_export(sys_d3d, ""D3D12SerializeRootSignature"");
+        if (!fn) return E_FAIL;
+
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].Descriptor.RegisterSpace = 0;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[1].Descriptor.ShaderRegister = 13;
+        params[1].Descriptor.RegisterSpace = 50;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC desc10 = {};
+        desc10.NumParameters = 2;
+        desc10.pParameters = params;
+        desc10.NumStaticSamplers = 0;
+        desc10.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* err = nullptr;
+        HRESULT hr = fn(&desc10, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &err);
+        if (err) err->Release();
+        if (FAILED(hr) || !blob) return E_FAIL;
+        bool wrote = write_blob_file(""expected_v10.bin"", blob);
+        blob->Release();
+        if (!wrote) return E_FAIL;
+    }
+
+    *pp = new DummyObj{ g_dummy_vtbl, 1 };
+    return S_OK;
+}
+
+static void* g_dev_vtbl[64] = {};
+
+extern ""C"" void WINAPI SetRenoDxMode(int mode) { g_mode = mode; }
+
+extern ""C"" HRESULT WINAPI D3D12CreateDevice(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void** pp) {
+    if (!pp) return E_POINTER;
+    g_dev_vtbl[0] = (void*)&Dev_QI;
+    g_dev_vtbl[1] = (void*)&Dummy_AddRef;
+    g_dev_vtbl[2] = (void*)&Dummy_Release;
+    g_dev_vtbl[10] = (void*)&Dev_CreateGfx;
+    g_dev_vtbl[11] = (void*)&Dev_CreateCs;
+    g_dev_vtbl[16] = (void*)&ReShade_CreateRootSignature;
+    *pp = new DummyObj{ g_dev_vtbl, 1 };
+    return S_OK;
+}
+");
+
+            // 2. Build renodx_repro.exe: exercises CreateRootSignature + CreateComputePipelineState across all 3 modes
+            string exeCpp = Path.Combine(root, "renodx_repro.cpp");
+            string exePath = Path.Combine(gameDir, "renodx_repro.exe");
+            File.WriteAllText(exeCpp, @"
+#define NOMINMAX
+#include <windows.h>
+#include <d3d12.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+
+static void make_min_dxbc(uint8_t out[48], uint32_t salt) {
+    memset(out, 0, 48);
+    memcpy(out, ""DXBC"", 4);
+    uint32_t ver = 1, total = 48, chunks = 1, off = 36, clen = 4;
+    memcpy(out + 20, &ver, 4);
+    memcpy(out + 24, &total, 4);
+    memcpy(out + 28, &chunks, 4);
+    memcpy(out + 32, &off, 4);
+    memcpy(out + 36, ""SHEX"", 4);
+    memcpy(out + 40, &clen, 4);
+    memcpy(out + 44, &salt, 4);
+}
+
+int main() {
+    HMODULE d3d = LoadLibraryW(L""d3d12.dll"");
+    if (!d3d || !GetProcAddress(d3d, ""Shaderless_StartWarm"")) return 2;
+
+    using PFN_CreateDev = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    using PFN_Ser10 = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    auto fn_create = (PFN_CreateDev)GetProcAddress(d3d, ""D3D12CreateDevice"");
+    auto fn_ser = (PFN_Ser10)GetProcAddress(d3d, ""D3D12SerializeRootSignature"");
+    if (!fn_create || !fn_ser) return 3;
+
+    ID3D12Device* dev = nullptr;
+    if (FAILED(fn_create(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev)) || !dev) return 4;
+
+    HMODULE backend = GetModuleHandleW(L""mock_reshade_backend.dll"");
+    using PFN_SetMode = void(WINAPI*)(int);
+    auto set_mode = (PFN_SetMode)GetProcAddress(backend, ""SetRenoDxMode"");
+    if (!set_mode) return 5;
+
+    // Serialize game's original 1-parameter root signature (CBV b0, space0) OUTSIDE CreateRootSignature
+    D3D12_ROOT_PARAMETER origParam = {};
+    origParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    origParam.Descriptor.ShaderRegister = 0;
+    origParam.Descriptor.RegisterSpace = 0;
+    origParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC origDesc = {};
+    origDesc.NumParameters = 1;
+    origDesc.pParameters = &origParam;
+    origDesc.NumStaticSamplers = 0;
+    origDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    ID3DBlob* origBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+    if (FAILED(fn_ser(&origDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &origBlob, &errBlob)) || !origBlob) return 6;
+    if (errBlob) errBlob->Release();
+
+    FILE* f = fopen(""expected_orig.bin"", ""wb"");
+    if (!f) return 8;
+    fwrite(origBlob->GetBufferPointer(), 1, origBlob->GetBufferSize(), f);
+    fclose(f);
+
+    void** vt = *(void***)dev;
+    using PFN_CreateRs = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
+    using PFN_CreateCs = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+    auto create_rs = (PFN_CreateRs)vt[16];
+    auto create_cs = (PFN_CreateCs)vt[11];
+
+    const int modes[3] = { 1, 2, 0 };
+    for (int i = 0; i < 3; ++i) {
+        set_mode(modes[i]);
+        ID3D12RootSignature* rs = nullptr;
+        if (FAILED(create_rs(dev, 0, origBlob->GetBufferPointer(), origBlob->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs)) || !rs)
+            return 10 + i;
+
+        uint8_t csCode[48];
+        make_min_dxbc(csCode, 0x100u + (uint32_t)i);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc = {};
+        csDesc.pRootSignature = rs;
+        csDesc.CS.pShaderBytecode = csCode;
+        csDesc.CS.BytecodeLength = sizeof(csCode);
+
+        ID3D12PipelineState* pso = nullptr;
+        if (FAILED(create_cs(dev, &csDesc, __uuidof(ID3D12PipelineState), (void**)&pso)) || !pso)
+            return 20 + i;
+    }
+
+    origBlob->Release();
+    return 0;
+}
+");
+
+            void CompileWithMingw(params string[] args)
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("x86_64-w64-mingw32-g++")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardError = true
+                };
+                foreach (var a in args) psi.ArgumentList.Add(a);
+                using var cp = System.Diagnostics.Process.Start(psi)!;
+                string err = cp.StandardError.ReadToEnd();
+                cp.WaitForExit();
+                Assert.AreEqual(0, cp.ExitCode, $"mingw compile failed: {err}");
+            }
+
+            CompileWithMingw("-O2", "-std=c++20", "-static", "-shared", "-o", backendDll, backendCpp, backendDef, "-ldxguid", "-luuid");
+            CompileWithMingw("-O2", "-std=c++20", "-static", "-o", exePath, exeCpp, "-ldxguid", "-luuid");
+
+            // 3. Install Shaderless recorder and verify MigrateLegacyFiles auto-upgrades an outdated real PE d3d12.dll
+            var game = MakeGame("4115450", GameSource.Steam, gameDir, exePath);
+            Shaderless.Core.Games.RecorderManager.Install(game);
+            string installedDll = Path.Combine(gameDir, "d3d12.dll");
+            Assert.IsTrue(File.Exists(installedDll));
+
+            byte[] freshBytes = File.ReadAllBytes(installedDll);
+            byte[] outdatedBytes = freshBytes.Concat(new byte[] { 0x00, 0x00, 0x00, 0x00 }).ToArray();
+            File.WriteAllBytes(installedDll, outdatedBytes);
+            Assert.AreNotEqual(freshBytes.Length, new FileInfo(installedDll).Length);
+
+            Shaderless.Core.Games.RecorderManager.MigrateLegacyFiles(gameDir);
+            CollectionAssert.AreEqual(freshBytes, File.ReadAllBytes(installedDll), "MigrateLegacyFiles must auto-refresh outdated armed PE d3d12.dll.");
+
+            // Chain mock_reshade_backend.dll via shaderless.ini `next=`
+            File.AppendAllText(Path.Combine(gameDir, "shaderless.ini"), "next=mock_reshade_backend.dll\r\n");
+
+            // 4. Execute renodx_repro.exe under Wine against our real d3d12.dll recorder + Wine system32\d3d12.dll
+            var winePsi = new System.Diagnostics.ProcessStartInfo("wine")
+            {
+                WorkingDirectory = gameDir,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            winePsi.ArgumentList.Add(exePath);
+            winePsi.Environment["WINEDLLOVERRIDES"] = "d3d12=n,b;mscoree=;mshtml=";
+
+            using (var wp = System.Diagnostics.Process.Start(winePsi)!)
+            {
+                bool exited = wp.WaitForExit(30000);
+                if (!exited)
+                {
+                    try { wp.Kill(true); } catch { }
+                    Assert.Fail("wine renodx_repro.exe timed out");
+                }
+                string stderr = wp.StandardError.ReadToEnd();
+                Assert.AreEqual(0, wp.ExitCode, $"renodx_repro.exe exited with code {wp.ExitCode}: {stderr}");
+            }
+
+            // 5. Verify shaderless.db recorded post-modification root signatures for modes 1 & 2, and original for mode 0
+            byte[] expectedOrig = File.ReadAllBytes(Path.Combine(gameDir, "expected_orig.bin"));
+            byte[] expectedV11 = File.ReadAllBytes(Path.Combine(gameDir, "expected_v11.bin"));
+            byte[] expectedV10 = File.ReadAllBytes(Path.Combine(gameDir, "expected_v10.bin"));
+
+            string shaOrig = Convert.ToHexStringLower(System.Security.Cryptography.SHA1.HashData(expectedOrig));
+            string shaV11 = Convert.ToHexStringLower(System.Security.Cryptography.SHA1.HashData(expectedV11));
+            string shaV10 = Convert.ToHexStringLower(System.Security.Cryptography.SHA1.HashData(expectedV10));
+
+            Assert.AreNotEqual(shaOrig, shaV11, "ReShade/RenoDX v1.1 root signature must differ from original.");
+            Assert.AreNotEqual(shaOrig, shaV10, "ReShade/RenoDX v1.0 root signature must differ from original.");
+
+            string dbPath = Path.Combine(gameDir, "shaderless.db");
+            Assert.IsTrue(File.Exists(dbPath), "Recorder must create shaderless.db.");
+
+            var blobs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var computePsos = new List<Shaderless.Engine.Planning.PsoDb.Pso>();
+            foreach (var rec in Shaderless.Engine.Planning.PsoDb.Read(dbPath))
+            {
+                if (rec.Tag == 'B' && rec.Payload.Length > 20)
+                {
+                    string h = Shaderless.Engine.Planning.PsoDb.Hex(rec.Payload.AsSpan(0, 20));
+                    blobs[h] = rec.Payload[20..];
+                }
+                else if (rec.Tag == 'C')
+                {
+                    computePsos.Add(Shaderless.Engine.Planning.PsoDb.Parse(rec));
+                }
+            }
+
+            Assert.HasCount(3, computePsos);
+
+            // PSO 0 (mode 1): ReShade + RenoDX v1.1 via <GameDir>\d3d12.dll export
+            Assert.AreEqual(shaV11, computePsos[0].Rs, "PSO 1 must reference post-RenoDX v1.1 root signature.");
+            Assert.IsTrue(blobs.TryGetValue(shaV11, out byte[]? recordedV11));
+            CollectionAssert.AreEqual(expectedV11, recordedV11);
+            Assert.IsTrue(Shaderless.Engine.Carved.Dxbc.RootSignatureValid(recordedV11));
+
+            // PSO 1 (mode 2): ReShade + RenoDX v1.0 via system32\d3d12.dll PE Export Address Table hook
+            Assert.AreEqual(shaV10, computePsos[1].Rs, "PSO 2 must reference post-RenoDX v1.0 root signature from system32 EAT hook.");
+            Assert.IsTrue(blobs.TryGetValue(shaV10, out byte[]? recordedV10));
+            CollectionAssert.AreEqual(expectedV10, recordedV10);
+            Assert.IsTrue(Shaderless.Engine.Carved.Dxbc.RootSignatureValid(recordedV10));
+
+            // PSO 2 (mode 0): Normal game (no layout rewrite) keeps original root signature unchanged
+            Assert.AreEqual(shaOrig, computePsos[2].Rs, "PSO 3 (no rewrite) must keep the game's original root signature.");
+            Assert.IsTrue(blobs.TryGetValue(shaOrig, out byte[]? recordedOrig));
+            CollectionAssert.AreEqual(expectedOrig, recordedOrig);
+            Assert.IsTrue(Shaderless.Engine.Carved.Dxbc.RootSignatureValid(recordedOrig));
+        }
+        finally
+        {
+            Shaderless.Core.AppPaths.TestDataDirOverride = prevDataOverride;
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    private static (byte[] Bin, byte[] Toc) BuildSyntheticCdvnV4Cache(byte driverTag, params (ulong K0, ulong K1, byte[] Payload)[] records)
+    {
+        byte[] header = new byte[32];
+        // Real NVIDIA 620.85+ CDVN v4 header: 'C','D','V','N', 0x00, 0x00, 0x04, 0x00
+        header[0] = (byte)'C';
+        header[1] = (byte)'D';
+        header[2] = (byte)'V';
+        header[3] = (byte)'N';
+        header[6] = 4; // major format version 4 -> 32-byte TOC entries (<QQ offset, length)
+        header[8] = driverTag;
+
+        using var binMs = new MemoryStream();
+        using var tocMs = new MemoryStream();
+        binMs.Write(header);
+        tocMs.Write(header);
+
+        byte[] recHdr = new byte[32];
+        byte[] tocEntry = new byte[32];
+        foreach (var (k0, k1, payload) in records)
+        {
+            ulong offset = (ulong)binMs.Position;
+            uint plen = (uint)payload.Length;
+
+            Array.Clear(recHdr);
+            recHdr[0] = 0x9d;
+            recHdr[1] = 0xa1;
+            recHdr[2] = 0x46;
+            recHdr[3] = 0x98;
+            BitConverter.TryWriteBytes(recHdr.AsSpan(28, 4), plen);
+
+            binMs.Write(recHdr);
+            binMs.Write(payload);
+
+            BitConverter.TryWriteBytes(tocEntry.AsSpan(0, 8), k0);
+            BitConverter.TryWriteBytes(tocEntry.AsSpan(8, 8), k1);
+            BitConverter.TryWriteBytes(tocEntry.AsSpan(16, 8), offset);
+            BitConverter.TryWriteBytes(tocEntry.AsSpan(24, 8), (ulong)plen);
+            tocMs.Write(tocEntry);
+        }
+
+        return (binMs.ToArray(), tocMs.ToArray());
+    }
+
+    [TestMethod]
+    public void Nvidia62085_NvdcV4_64BitTocEntries_PacksSplitsSeedsMergesAndRunsPythonHook()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "shaderless-nvdc-v4-" + Guid.NewGuid().ToString("N"));
+        string shaderCacheDir = Path.Combine(root, "shadercache", "999999");
+        string glCache = Path.Combine(shaderCacheDir, "nvidiav1", "GLCache");
+        string vkd3dCache = Path.Combine(shaderCacheDir, "VKD3D_shader_cache");
+        string relLeaf = Path.Combine("3d91cd379c3f869aec159a825aabc70c", "ca212eac8b1e670f");
+        string glLeaf = Path.Combine(glCache, relLeaf);
+        Directory.CreateDirectory(glLeaf);
+        Directory.CreateDirectory(vkd3dCache);
+
+        try
+        {
+            const uint dictId = 0x0267E43Fu;
+
+            // 1. Non-multiple-of-3 CDVN v4 TOC counts (1 entry = 64B, 2 entries = 96B where (len-32)%24 != 0)
+            var (oneEntryBin, oneEntryToc) = BuildSyntheticCdvnV4Cache(0x62, MakeNvdictRecord(0x62, dictId, payloadBytes: 256));
+            Assert.HasCount(64, oneEntryToc);
+            Assert.AreEqual(32, ProtonRunner.GetNvdcTocEntryStride(oneEntryToc));
+            Assert.IsTrue(ProtonRunner.IsNvdcHeader(oneEntryToc));
+
+            var (twoEntryBin, twoEntryToc) = BuildSyntheticCdvnV4Cache(
+                0x62,
+                MakeNvdictRecord(0x62, dictId, payloadBytes: 256),
+                MakeZstdShaderRecord(10, 100, dictId, payloadBytes: 320));
+            Assert.HasCount(96, twoEntryToc);
+            Assert.IsTrue(ProtonRunner.IsNvdcHeader(twoEntryToc));
+
+            string donorBin = Path.Combine(glLeaf, "steamapp_shader_cache0.bin");
+            string donorToc = Path.Combine(glLeaf, "steamapp_shader_cache0.toc");
+            File.WriteAllBytes(donorBin, twoEntryBin);
+            File.WriteAllBytes(donorToc, twoEntryToc);
+
+            Assert.AreEqual(dictId, ProtonRunner.TryGetNvidiaCacheDictId(donorBin, donorToc));
+
+            // 2. Capture & Apply _NVDICT_ seed on CDVN v4 -> writes 64-byte 1-entry TOC, and cleans unused 64-byte seed
+            var seed = ProtonRunner.CaptureNvidiaDictionarySeed([glCache]);
+            Assert.IsNotNull(seed);
+            Assert.AreEqual(dictId, seed.DictId);
+            Assert.HasCount(32, seed.TocEntry24);
+
+            string unusedRoot = Path.Combine(root, "unused-v4-seed");
+            string unusedGl = Path.Combine(unusedRoot, "nvidiav1", "GLCache");
+            string unusedVkd3d = Path.Combine(unusedRoot, "VKD3D_shader_cache");
+            Directory.CreateDirectory(unusedVkd3d);
+            Assert.IsTrue(ProtonRunner.ApplyNvidiaDictionarySeed(unusedGl, seed));
+            string unusedSeedToc = Path.Combine(unusedGl, relLeaf, "steamapp_merged_shader_cache.toc");
+            Assert.AreEqual(64L, new FileInfo(unusedSeedToc).Length);
+            Assert.AreEqual(dictId, ProtonRunner.TryGetNvidiaCacheDictId(Path.ChangeExtension(unusedSeedToc, ".bin"), unusedSeedToc));
+
+            ProtonRunner.FinalizeDriverCaches(unusedRoot, unusedVkd3d, unusedGl);
+            Assert.IsFalse(File.Exists(unusedSeedToc), "Unused 64-byte CDVN v4 _NVDICT_ seed must be removed on finalize.");
+
+            // 3. PackNvidiaGlCacheDirectory deduplicates & splits CDVN v4 writable buckets into < maxPartBytes parts
+            var (wb1Bin, wb1Toc) = BuildSyntheticCdvnV4Cache(
+                0x62,
+                MakeZstdShaderRecord(10, 100, dictId, payloadBytes: 320), // duplicate of donor
+                MakeZstdShaderRecord(20, 200, dictId, payloadBytes: 320),
+                MakeZstdShaderRecord(30, 300, dictId, payloadBytes: 320));
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache1.bin"), wb1Bin);
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache1.toc"), wb1Toc);
+
+            ProtonRunner.PackNvidiaGlCacheDirectory(glLeaf, maxPartBytes: 900);
+
+            string mergedToc = Path.Combine(glLeaf, "steamapp_merged_shader_cache.toc");
+            string part1Toc = Path.Combine(glLeaf, "shaderless_part1.toc");
+            Assert.IsTrue(File.Exists(mergedToc), "Expected steamapp_merged_shader_cache.toc");
+            Assert.IsTrue(File.Exists(part1Toc), "Expected spill into shaderless_part1.toc");
+            Assert.AreEqual(dictId, ProtonRunner.TryGetNvidiaCacheDictId(Path.ChangeExtension(part1Toc, ".bin"), part1Toc));
+
+            var packedKeys = ReadTocKeys(mergedToc);
+            packedKeys.AddRange(ReadTocKeys(part1Toc));
+            Assert.HasCount(4, packedKeys, "Expected _NVDICT_ + 3 unique shaders across CDVN v4 parts.");
+            Assert.AreEqual(4, packedKeys.Distinct().Count());
+
+            // 4. MergeOrPromoteNvidiaGlCache appends a new CDVN v4 entry cleanly
+            string mergeDir = Path.Combine(root, "merge-v4");
+            Directory.CreateDirectory(mergeDir);
+            string dstBin = Path.Combine(mergeDir, "dst.bin");
+            string dstToc = Path.Combine(mergeDir, "dst.toc");
+            string srcBin = Path.Combine(mergeDir, "src.bin");
+            string srcToc = Path.Combine(mergeDir, "src.toc");
+            File.WriteAllBytes(dstBin, oneEntryBin);
+            File.WriteAllBytes(dstToc, oneEntryToc);
+            var (extraBin, extraToc) = BuildSyntheticCdvnV4Cache(0x62, MakeZstdShaderRecord(77, 770, dictId, payloadBytes: 128));
+            File.WriteAllBytes(srcBin, extraBin);
+            File.WriteAllBytes(srcToc, extraToc);
+
+            ProtonRunner.MergeOrPromoteNvidiaGlCache(srcBin, srcToc, dstBin, dstToc);
+            Assert.AreEqual(96L, new FileInfo(dstToc).Length);
+            Assert.HasCount(2, ReadTocKeys(dstToc));
+
+            // 5. Python user_settings.py v9 merges a fresh CDVN v4 runtime bucket and emits RO names
+            var (rtBin, rtToc) = BuildSyntheticCdvnV4Cache(
+                0x62,
+                MakeZstdShaderRecord(30, 300, dictId, payloadBytes: 320), // duplicate
+                MakeZstdShaderRecord(40, 400, dictId, payloadBytes: 320)); // new
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache0.bin"), rtBin);
+            File.WriteAllBytes(Path.Combine(glLeaf, "steamapp_shader_cache0.toc"), rtToc);
+
+            string script = ProtonRunner.BuildProtonUserSettingsScript(new AppSettings(MaxCacheSizeGb: 25), maxNvidiaPartBytes: 900);
+            Assert.Contains("shaderless-glcache-merge-v9", script);
+
+            string protonDir = Path.Combine(root, "ProtonV4");
+            Directory.CreateDirectory(protonDir);
+            File.WriteAllText(Path.Combine(protonDir, "user_settings.py"), script);
+
+            string harnessPy = Path.Combine(root, "run_v4_hook.py");
+            File.WriteAllText(harnessPy, """
+import sys, json
+sys.path.insert(0, sys.argv[1])
+import user_settings as us
+print(json.dumps({
+    "ro_names": us.user_settings.get("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"),
+}))
+""");
+
+            var psi = new System.Diagnostics.ProcessStartInfo("python3")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(harnessPy);
+            psi.ArgumentList.Add(protonDir);
+            psi.Environment["STEAM_COMPAT_SHADER_PATH"] = shaderCacheDir;
+            psi.Environment.Remove("__GL_SHADER_DISK_CACHE_PATH");
+            psi.Environment.Remove("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME");
+
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            string stdout = proc.StandardOutput.ReadToEnd().Trim();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(10_000);
+            Assert.AreEqual(0, proc.ExitCode, $"python3 v9 hook failed: {stderr}");
+
+            Assert.IsFalse(File.Exists(Path.Combine(glLeaf, "steamapp_shader_cache0.bin")), "Python v9 hook must merge and remove writable CDVN v4 bucket.");
+            var allAfterPy = ReadTocKeys(mergedToc);
+            foreach (string pt in Directory.GetFiles(glLeaf, "shaderless_part*.toc"))
+                allAfterPy.AddRange(ReadTocKeys(pt));
+            Assert.HasCount(5, allAfterPy, "Expected _NVDICT_ + 4 unique shaders after Python v9 CDVN v4 merge.");
+            Assert.AreEqual(5, allAfterPy.Distinct().Count());
+
+            using var doc = System.Text.Json.JsonDocument.Parse(stdout);
+            string roNames = doc.RootElement.GetProperty("ro_names").GetString() ?? "";
+            Assert.Contains("steamapp_merged_shader_cache", roNames);
+            Assert.Contains("shaderless_part1", roNames);
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    private sealed class NonRebootingBackendWrapper(IDriverBackend inner) : IDriverBackend
+    {
+        public GpuVendor Vendor => inner.Vendor;
+
+        public async Task<DriverInfo> GetDriverInfoAsync(CancellationToken cancellationToken = default)
+        {
+            var info = await inner.GetDriverInfoAsync(cancellationToken);
+            return info.RebootRequired
+                ? info with
+                {
+                    RebootRequired = false,
+                    RebootReason = null,
+                    Status = info.Status == DriverCacheStatus.RebootRequired ? DriverCacheStatus.Healthy : info.Status
+                }
+                : info;
+        }
+
+        public Task ClearCacheAsync(CancellationToken cancellationToken = default) => inner.ClearCacheAsync(cancellationToken);
+        public Task ClearAllCachesAsync(CancellationToken cancellationToken = default) => inner.ClearAllCachesAsync(cancellationToken);
+        public Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default, string? installPath = null) =>
+            inner.ClearGameCacheAsync(gameId, source, prefixPath, cancellationToken, installPath);
+        public string GetRecommendedEnvironmentVariables() => inner.GetRecommendedEnvironmentVariables();
+        public Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null, string? installPath = null) =>
+            inner.GetGameCacheStatsAsync(gameId, source, prefixPath, installPath);
     }
 }
 

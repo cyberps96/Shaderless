@@ -1,4 +1,6 @@
 using Shaderless.Core.Models;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Shaderless.Core.Games;
@@ -68,6 +70,7 @@ public class HeroicLinuxSource : IGameSource
                 foreach (var (heroicConfig, isFlatpak) in activeRoots)
                 {
                     var seenIdsInScope = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var libraryArtwork = LoadHeroicLibraryArtworkMap(heroicConfig);
 
                     // 1. Epic Games from legendary installed.json
                     string legendaryInstalled = Path.Combine(heroicConfig, "legendaryConfig", "legendary", "installed.json");
@@ -129,6 +132,7 @@ public class HeroicLinuxSource : IGameSource
 
                                     string? prefix = ReadGamePrefixFromHeroicConfig(heroicConfig, appId, title);
                                     var (engine, estimated) = GameEngineDetector.Detect(installPath);
+                                    libraryArtwork.TryGetValue(appId, out var legArt);
 
                                     discovered.Add(new GameInfo(
                                         Id: isFlatpak ? $"flatpak_{appId}" : appId,
@@ -137,14 +141,15 @@ public class HeroicLinuxSource : IGameSource
                                         InstallPath: installPath,
                                         ExecutablePath: exePath,
                                         PrefixPath: prefix,
-                                        BannerPath: null,
+                                        BannerPath: legArt.BannerPath,
                                         Engine: engine,
                                         State: CacheState.NeedsCompilation,
                                         TotalShadersEstimated: estimated,
                                         CompiledShadersCount: 0,
                                         LastCompiledAt: null,
                                         IsFlatpak: isFlatpak,
-                                        LauncherRunner: "legendary"
+                                        LauncherRunner: "legendary",
+                                        HeroPath: legArt.HeroPath ?? legArt.BannerPath
                                     ));
                                 }
                             }
@@ -228,6 +233,7 @@ public class HeroicLinuxSource : IGameSource
 
                                     string? prefix = ReadGamePrefixFromHeroicConfig(heroicConfig, appId, title);
                                     var (engine, estimated) = GameEngineDetector.Detect(installPath);
+                                    var sideArt = ResolveHeroicArtFromElement(item, Path.Combine(heroicConfig, "images-cache"));
 
                                     discovered.Add(new GameInfo(
                                         Id: isFlatpak ? $"flatpak_{appId}" : appId,
@@ -236,14 +242,15 @@ public class HeroicLinuxSource : IGameSource
                                         InstallPath: installPath,
                                         ExecutablePath: exePath,
                                         PrefixPath: prefix,
-                                        BannerPath: null,
+                                        BannerPath: sideArt.BannerPath,
                                         Engine: engine,
                                         State: CacheState.NeedsCompilation,
                                         TotalShadersEstimated: estimated,
                                         CompiledShadersCount: 0,
                                         LastCompiledAt: null,
                                         IsFlatpak: isFlatpak,
-                                        LauncherRunner: "sideload"
+                                        LauncherRunner: "sideload",
+                                        HeroPath: sideArt.HeroPath ?? sideArt.BannerPath
                                     ));
                                 }
                             }
@@ -303,6 +310,7 @@ public class HeroicLinuxSource : IGameSource
 
                                     string? prefix = ReadGamePrefixFromHeroicConfig(heroicConfig, appId, title);
                                     var (engine, estimated) = GameEngineDetector.Detect(installPath);
+                                    libraryArtwork.TryGetValue(appId, out var gogArt);
 
                                     discovered.Add(new GameInfo(
                                         Id: isFlatpak ? $"flatpak_{appId}" : appId,
@@ -311,14 +319,15 @@ public class HeroicLinuxSource : IGameSource
                                         InstallPath: installPath,
                                         ExecutablePath: exePath,
                                         PrefixPath: prefix,
-                                        BannerPath: null,
+                                        BannerPath: gogArt.BannerPath,
                                         Engine: engine,
                                         State: CacheState.NeedsCompilation,
                                         TotalShadersEstimated: estimated,
                                         CompiledShadersCount: 0,
                                         LastCompiledAt: null,
                                         IsFlatpak: isFlatpak,
-                                        LauncherRunner: "gog"
+                                        LauncherRunner: "gog",
+                                        HeroPath: gogArt.HeroPath ?? gogArt.BannerPath
                                     ));
                                 }
                             }
@@ -419,6 +428,93 @@ public class HeroicLinuxSource : IGameSource
                 return bin;
             }
         }
+        return null;
+    }
+
+    private static Dictionary<string, (string? BannerPath, string? HeroPath)> LoadHeroicLibraryArtworkMap(string heroicConfig)
+    {
+        var map = new Dictionary<string, (string? BannerPath, string? HeroPath)>(StringComparer.OrdinalIgnoreCase);
+        string imagesCache = Path.Combine(heroicConfig, "images-cache");
+        if (!Directory.Exists(imagesCache))
+            return map;
+
+        string[] storeFiles =
+        [
+            Path.Combine(heroicConfig, "store_cache", "legendary_library.json"),
+            Path.Combine(heroicConfig, "store_cache", "gog_library.json"),
+            Path.Combine(heroicConfig, "store_cache", "nile_library.json")
+        ];
+
+        foreach (string libFile in storeFiles)
+        {
+            if (!File.Exists(libFile)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(libFile));
+                JsonElement arr = default;
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    ((doc.RootElement.TryGetProperty("library", out arr) && arr.ValueKind == JsonValueKind.Array) ||
+                     (doc.RootElement.TryGetProperty("games", out arr) && arr.ValueKind == JsonValueKind.Array)))
+                {
+                    foreach (var item in arr.EnumerateArray())
+                    {
+                        string? appName = item.TryGetProperty("app_name", out var an) ? an.GetString() : null;
+                        if (string.IsNullOrWhiteSpace(appName)) continue;
+                        var art = ResolveHeroicArtFromElement(item, imagesCache);
+                        if (art.BannerPath != null || art.HeroPath != null)
+                        {
+                            map[appName] = art;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore malformed optional store cache
+            }
+        }
+
+        return map;
+    }
+
+    private static (string? BannerPath, string? HeroPath) ResolveHeroicArtFromElement(JsonElement item, string imagesCache)
+    {
+        string? cover = ResolveCachedHeroicArtUrl(item, "art_cover", imagesCache);
+        string? square = ResolveCachedHeroicArtUrl(item, "art_square", imagesCache);
+        string? bg = ResolveCachedHeroicArtUrl(item, "art_background", imagesCache);
+
+        string? banner = cover ?? square ?? bg;
+        string? hero = bg ?? cover ?? square;
+        return (banner, hero);
+    }
+
+    private static string? ResolveCachedHeroicArtUrl(JsonElement item, string propName, string imagesCache)
+    {
+        if (!item.TryGetProperty(propName, out var prop) || prop.ValueKind != JsonValueKind.String)
+            return null;
+
+        string? raw = prop.GetString();
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        if (raw.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
+            Uri.TryCreate(raw, UriKind.Absolute, out var fileUri) &&
+            File.Exists(fileUri.LocalPath))
+        {
+            return fileUri.LocalPath;
+        }
+
+        if (Path.IsPathRooted(raw) && File.Exists(raw))
+            return raw;
+
+        if (Directory.Exists(imagesCache))
+        {
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
+            string cachedPath = Path.Combine(imagesCache, Convert.ToHexStringLower(hash));
+            if (File.Exists(cachedPath))
+                return cachedPath;
+        }
+
         return null;
     }
 }

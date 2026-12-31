@@ -12,6 +12,8 @@
     <Product>Shaderless</Product>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Version>0.4.0-beta</Version>
+    <RollForward>Major</RollForward>
   </PropertyGroup>
 
 </Project>

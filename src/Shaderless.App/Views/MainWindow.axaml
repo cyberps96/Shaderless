@@ -1,0 +1,1643 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Shaderless.App.ViewModels"
+        xmlns:controls="using:Shaderless.App.Controls"
+        x:Class="Shaderless.App.Views.MainWindow"
+        x:DataType="vm:WorkbenchViewModel"
+        Title="Shaderless — Linux Proton Shader Compiler"
+        Icon="avares://Shaderless/Assets/shaderless.png"
+        Width="1240"
+        Height="780"
+        MinWidth="900"
+        MinHeight="600"
+        WindowStartupLocation="CenterScreen">
+
+  <Grid>
+    <!-- MAIN WORKBENCH SHELL -->
+    <Grid RowDefinitions="42,Auto,*,Auto">
+
+      <!-- ROW 0: TOP INSTRUMENT HEADER -->
+      <Border Grid.Row="0"
+              Background="#0B0C0E"
+              BorderBrush="#23272E"
+              BorderThickness="0,0,0,1"
+              Padding="14,0">
+        <Grid ColumnDefinitions="Auto,1,*,Auto">
+          <!-- Brand Monogram -->
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="0,0,12,0">
+            <Border Width="22" Height="22"
+                    Background="#15181F"
+                    BorderBrush="#2E3440"
+                    BorderThickness="1"
+                    CornerRadius="2">
+              <Path Data="{StaticResource IconBolt}"
+                    Fill="#ECEFF4"
+                    Stretch="Uniform"
+                    Width="11" Height="12"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center" />
+            </Border>
+            <TextBlock Text="SHADERLESS"
+                       FontWeight="Bold"
+                       FontSize="12.5"
+                       LetterSpacing="1.0"
+                       Foreground="#ECEFF4"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="{Binding VersionText}"
+                       FontFamily="{StaticResource MonoFont}"
+                       FontSize="10.5"
+                       Foreground="#68707E"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <!-- Vertical Seam -->
+          <Border Grid.Column="1" Background="#23272E" Width="1" Margin="0,9" />
+
+          <!-- Concise Live GPU & Cache Readout -->
+          <Border Grid.Column="2"
+                  VerticalAlignment="Center"
+                  Margin="12,0"
+                  ClipToBounds="True"
+                  ToolTip.Tip="{Binding GpuFullTooltip}">
+            <Grid ColumnDefinitions="Auto,*">
+              <Ellipse Grid.Column="0" Width="6" Height="6" Fill="{Binding HeaderStatusDotBrush}" VerticalAlignment="Center" Margin="0,0,7,0" />
+              <TextBlock Grid.Column="1"
+                         VerticalAlignment="Center"
+                         FontSize="12"
+                         TextTrimming="CharacterEllipsis">
+                <Run Text="{Binding GpuDeviceText}" FontWeight="SemiBold" Foreground="#E4E8F0" />
+                <Run Text="  ·  " Foreground="#484F5C" />
+                <Run Text="{Binding GpuDriverText}" FontFamily="{StaticResource MonoFont}" Foreground="#9AA2B0" />
+                <Run Text="  ·  " Foreground="#484F5C" />
+                <Run Text="{Binding TotalCacheText}" FontFamily="{StaticResource MonoFont}" FontWeight="SemiBold" Foreground="#ECEFF4" />
+              </TextBlock>
+            </Grid>
+          </Border>
+
+          <!-- Right Toolbar (collapses utility labels cleanly below 1080px so GPU telemetry never gets crushed) -->
+          <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <Button Classes="wb-btn" Command="{Binding RescanCommand}" ToolTip.Tip="Rescan launcher libraries">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <Path Data="{StaticResource IconRefresh}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding RescanButtonLabel}" IsVisible="{Binding ShowUtilityButtonLabels}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button Classes="wb-btn" Command="{Binding OpenDiagnoseCommand}" ToolTip.Tip="Library discovery diagnostics">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <Path Data="{StaticResource IconPulse}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                <TextBlock Text="Diagnose" IsVisible="{Binding ShowUtilityButtonLabels}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button Classes="wb-btn" Command="{Binding OpenGuideCommand}" ToolTip.Tip="Workflow guide: Full Compile vs Record">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <Path Data="{StaticResource IconGuide}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                <TextBlock Text="Guide" IsVisible="{Binding ShowUtilityButtonLabels}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button Classes="wb-btn" Command="{Binding OpenSupportCommand}" ToolTip.Tip="Support Shaderless">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <Path Data="{StaticResource IconHeart}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                <TextBlock Text="Support" IsVisible="{Binding ShowUtilityButtonLabels}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button Classes="wb-btn" Command="{Binding OpenSettingsCommand}" ToolTip.Tip="Settings, automation, and cache governance">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <Path Data="{StaticResource IconSliders}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                <TextBlock Text="Settings" IsVisible="{Binding ShowUtilityButtonLabels}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Border Width="1" Background="#23272E" Margin="3,5" />
+
+            <Button Classes="wb-primary" Command="{Binding CompileAllCommand}" ToolTip.Tip="Pre-compile all uncompiled and stale games sequentially">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <Path Data="{StaticResource IconBolt}" IsVisible="{Binding !IsDockCompiling}" Width="11" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding CompileAllButtonLabel}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- ROW 1: SYSTEM BANNERS (REBOOT GUARD / GLOBAL DRIVER UPDATE / RELEASE NOTICE) -->
+      <StackPanel Grid.Row="1">
+        <!-- D1.2: Reboot-Required Hardware Guard Strip -->
+        <Border IsVisible="{Binding HasRebootBanner}"
+                Background="#1D0F12"
+                BorderBrush="#4A2026"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="3,Auto,*">
+            <Border Grid.Column="0" Background="#E05555" />
+            <Border Grid.Column="1"
+                    Background="#2B1418"
+                    BorderBrush="#5C2830"
+                    BorderThickness="1"
+                    CornerRadius="2"
+                    Padding="6,2"
+                    Margin="12,6,10,6"
+                    VerticalAlignment="Center">
+              <TextBlock Text="REBOOT REQUIRED"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="10"
+                         FontWeight="Bold"
+                         LetterSpacing="0.5"
+                         Foreground="#F07575" />
+            </Border>
+            <TextBlock Grid.Column="2"
+                       Text="{Binding RebootBannerText}"
+                       FontSize="12"
+                       Foreground="#E8D7DA"
+                       VerticalAlignment="Center"
+                       Margin="0,6,14,6"
+                       TextTrimming="CharacterEllipsis" />
+          </Grid>
+        </Border>
+
+        <!-- D1.1: Global GPU Driver Update Notice Strip -->
+        <Border IsVisible="{Binding HasDriverUpdateBanner}"
+                Background="#19140C"
+                BorderBrush="#362A16"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="3,Auto,*,Auto">
+            <Border Grid.Column="0" Background="#E0A538" />
+            <Border Grid.Column="1"
+                    Background="#261D0F"
+                    BorderBrush="#4E3B1B"
+                    BorderThickness="1"
+                    CornerRadius="2"
+                    Padding="6,2"
+                    Margin="12,6,10,6"
+                    VerticalAlignment="Center">
+              <TextBlock Text="{Binding DriverUpdateBadgeText}"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="10"
+                         FontWeight="Bold"
+                         LetterSpacing="0.5"
+                         Foreground="#E0A538" />
+            </Border>
+            <TextBlock Grid.Column="2"
+                       Text="{Binding DriverUpdateBannerText}"
+                       FontSize="12"
+                       Foreground="#E6E0D6"
+                       VerticalAlignment="Center"
+                       Margin="0,6,12,6"
+                       TextTrimming="CharacterEllipsis" />
+            <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,4,12,4">
+              <Button Classes="wb-amber"
+                      Command="{Binding RecompileDriverStaleCommand}"
+                      ToolTip.Tip="Sequentially rebuild all games invalidated by the GPU driver update">
+                <StackPanel Orientation="Horizontal" Spacing="5">
+                  <Path Data="{StaticResource IconBolt}" Width="10" Height="11" Stretch="Uniform" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding DriverUpdateActionLabel}" FontSize="11.5" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <Button Classes="wb-close"
+                      Width="24" Height="24"
+                      Command="{Binding DismissDriverBannerCommand}"
+                      ToolTip.Tip="Hide this banner until the next driver update">
+                <Path Data="{StaticResource IconClose}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="9" Height="9" Stretch="Uniform" />
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- GitHub Update Strip -->
+        <Border IsVisible="{Binding HasUpdateBanner}"
+                Background="#101923"
+                BorderBrush="#223F54"
+                BorderThickness="0,0,0,1"
+                Padding="14,5">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding UpdateBannerText}"
+                       FontSize="12"
+                       Foreground="#DCE4EE"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+              <Button Classes="wb-btn" Padding="9,3" Command="{Binding OpenUpdateReleaseCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="5">
+                  <TextBlock Text="Release Notes" FontSize="11.5" />
+                  <Path Data="{StaticResource IconExternal}" Stroke="#D8DEE9" StrokeThickness="1.3" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <Button Classes="wb-close" Command="{Binding DismissUpdateBannerCommand}" ToolTip.Tip="Dismiss for this version">
+                <Path Data="{StaticResource IconClose}" Stroke="#8D96A5" StrokeThickness="1.4" Width="10" Height="10" Stretch="Uniform" />
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+      </StackPanel>
+
+      <!-- ROW 2: SHARED-BORDER SPLIT WORKBENCH -->
+      <Grid Grid.Row="2">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="1.36*" MinWidth="495" />
+          <ColumnDefinition Width="1" />
+          <ColumnDefinition Width="1*" MinWidth="390" />
+        </Grid.ColumnDefinitions>
+
+        <!-- LEFT PANE: PRECISION GAME LIBRARY -->
+        <Grid Grid.Column="0" RowDefinitions="36,25,*" Background="#101215">
+
+          <!-- Filter & Search Strip -->
+          <Border Grid.Row="0"
+                  Background="#13161B"
+                  BorderBrush="#23272E"
+                  BorderThickness="0,0,0,1"
+                  Padding="5,0,10,0">
+            <Grid ColumnDefinitions="Auto,1,Auto,*">
+              <StackPanel Grid.Column="0" Orientation="Horizontal">
+                <Button Classes="wb-tab" Classes.active="{Binding IsFilterAll}" Command="{Binding SetFilterAllCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <TextBlock Text="All" />
+                    <TextBlock Text="{Binding CountAll}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#747D8C" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button Classes="wb-tab" Classes.active="{Binding IsFilterSteam}" Command="{Binding SetFilterSteamCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <TextBlock Text="Steam" />
+                    <TextBlock Text="{Binding CountSteam}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#747D8C" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button Classes="wb-tab" Classes.active="{Binding IsFilterHeroic}" Command="{Binding SetFilterHeroicCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <TextBlock Text="Heroic" />
+                    <TextBlock Text="{Binding CountHeroic}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#747D8C" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button Classes="wb-tab" Classes.active="{Binding IsFilterLutris}" Command="{Binding SetFilterLutrisCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <TextBlock Text="Lutris" />
+                    <TextBlock Text="{Binding CountLutris}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#747D8C" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+              </StackPanel>
+
+              <Border Grid.Column="1" Width="1" Background="#23272E" Margin="3,7" />
+
+              <Button Grid.Column="2"
+                      Classes="wb-tab"
+                      Classes.active-amber="{Binding NeedsActionOnly}"
+                      Command="{Binding ToggleNeedsActionCommand}"
+                      ToolTip.Tip="Filter to games that are stale, uncompiled, or have newly recorded pipelines">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <TextBlock Text="Needs Action" />
+                  <TextBlock Text="{Binding CountNeedsAction}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#E0A538" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+
+              <!-- Search Input -->
+              <Grid Grid.Column="3" VerticalAlignment="Center" Margin="8,0,0,0" MinWidth="105">
+                <TextBox x:Name="SearchBox"
+                         Classes="wb-input"
+                         Text="{Binding SearchQuery, Mode=TwoWay}"
+                         PlaceholderText="/ Filter…"
+                         Padding="25,4,22,4" />
+                <Path Data="{StaticResource IconSearch}"
+                      Stroke="#68707E"
+                      StrokeThickness="1.3"
+                      Width="11.5" Height="11.5"
+                      Stretch="Uniform"
+                      HorizontalAlignment="Left"
+                      VerticalAlignment="Center"
+                      Margin="8,0,0,0"
+                      IsHitTestVisible="False" />
+                <Button Classes="wb-close"
+                        Width="20" Height="20"
+                        IsVisible="{Binding HasSearchQuery}"
+                        Command="{Binding ClearSearchCommand}"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        Margin="0,0,3,0">
+                  <Path Data="{StaticResource IconClose}" Stroke="#8D96A5" StrokeThickness="1.4" Width="8.5" Height="8.5" Stretch="Uniform" />
+                </Button>
+              </Grid>
+            </Grid>
+          </Border>
+
+          <!-- Table Column Header Strip (Locked pixel-for-pixel to row column widths: 3, 64, *, 66, 82, 118, 12) -->
+          <Border Grid.Row="1"
+                  Background="#0D0F12"
+                  BorderBrush="#1D2027"
+                  BorderThickness="0,0,0,1">
+            <Grid ColumnDefinitions="3,64,*,66,82,118,12" VerticalAlignment="Center">
+              <TextBlock Grid.Column="1" Grid.ColumnSpan="2"
+                         Text="GAME / RUNTIME"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="10"
+                         FontWeight="SemiBold"
+                         LetterSpacing="0.6"
+                         Foreground="#656D7C"
+                         Margin="10,0,0,0" />
+              <TextBlock Grid.Column="3"
+                         Text="RECORDED"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="10"
+                         FontWeight="SemiBold"
+                         LetterSpacing="0.5"
+                         Foreground="#656D7C"
+                         TextAlignment="Right"
+                         HorizontalAlignment="Stretch" />
+              <TextBlock Grid.Column="4"
+                         Text="CACHE"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="10"
+                         FontWeight="SemiBold"
+                         LetterSpacing="0.5"
+                         Foreground="#656D7C"
+                         TextAlignment="Right"
+                         HorizontalAlignment="Stretch" />
+              <TextBlock Grid.Column="5"
+                         Text="STATUS"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="10"
+                         FontWeight="SemiBold"
+                         LetterSpacing="0.5"
+                         Foreground="#656D7C"
+                         TextAlignment="Right"
+                         HorizontalAlignment="Stretch" />
+            </Grid>
+          </Border>
+
+          <!-- Scrollable Library Rows -->
+          <Grid Grid.Row="2">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" AllowAutoHide="True">
+              <ItemsControl ItemsSource="{Binding FilteredGames}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:GameRowViewModel">
+                    <Button Classes="wb-row" Click="OnLibraryRowClicked">
+                      <Border Background="{Binding RowBackground}"
+                              BorderBrush="#1A1D24"
+                              BorderThickness="0,0,0,1"
+                              Height="52">
+                        <Grid ColumnDefinitions="3,64,*,66,82,118,12">
+                          <!-- Left Active Selection Rail -->
+                          <Border Grid.Column="0"
+                                  Background="{Binding SelectionBarBrush}"
+                                  Opacity="{Binding SelectionBarOpacity}" />
+
+                          <!-- 16:9 Artwork Tile -->
+                          <Border Grid.Column="1"
+                                  Width="50" Height="30"
+                                  Margin="10,0,4,0"
+                                  CornerRadius="2"
+                                  ClipToBounds="True"
+                                  Background="#171A21"
+                                  BorderBrush="#272C36"
+                                  BorderThickness="1"
+                                  VerticalAlignment="Center">
+                            <Panel>
+                              <TextBlock Text="{Binding Monogram}"
+                                         IsVisible="{Binding !HasThumbnail}"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="10"
+                                         FontWeight="Bold"
+                                         Foreground="#5F6673"
+                                         HorizontalAlignment="Center"
+                                         VerticalAlignment="Center" />
+                              <Image Source="{Binding Thumbnail}"
+                                     IsVisible="{Binding HasThumbnail}"
+                                     Stretch="UniformToFill" />
+                            </Panel>
+                          </Border>
+
+                          <!-- Game Title & Engine Sub-line -->
+                          <StackPanel Grid.Column="2"
+                                      VerticalAlignment="Center"
+                                      Spacing="2"
+                                      Margin="3,0,8,0">
+                            <TextBlock Text="{Binding Name}"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       Foreground="#ECEFF4"
+                                       TextTrimming="CharacterEllipsis" />
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                              <TextBlock Text="{Binding SourceBadgeText}"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="10"
+                                         Foreground="#798292"
+                                         VerticalAlignment="Center" />
+                              <TextBlock Text="·" Foreground="#434A56" FontSize="10" VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding EngineShort}"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="10"
+                                         Foreground="#9AA2B0"
+                                         VerticalAlignment="Center" />
+                              <StackPanel Orientation="Horizontal"
+                                          Spacing="5"
+                                          IsVisible="{Binding IsRecorderArmed}"
+                                          VerticalAlignment="Center">
+                                <TextBlock Text="·" Foreground="#434A56" FontSize="10" VerticalAlignment="Center" />
+                                <TextBlock Text="ARMED"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="9.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="#63B0DF" />
+                              </StackPanel>
+                              <TextBlock Text="{Binding NewRecordedDeltaText}"
+                                         IsVisible="{Binding ShowNewRecordedDelta}"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="10"
+                                         FontWeight="SemiBold"
+                                         Foreground="#E0A538"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </StackPanel>
+
+                          <!-- Tabular Recorded Count -->
+                          <TextBlock Grid.Column="3"
+                                     Text="{Binding RecordedShortText}"
+                                     FontFamily="{StaticResource MonoFont}"
+                                     FontSize="11.5"
+                                     Foreground="{Binding RecordedShortBrush}"
+                                     TextAlignment="Right"
+                                     HorizontalAlignment="Stretch"
+                                     VerticalAlignment="Center" />
+
+                          <!-- Tabular Disk Cache Size -->
+                          <TextBlock Grid.Column="4"
+                                     Text="{Binding CacheSizeText}"
+                                     FontFamily="{StaticResource MonoFont}"
+                                     FontSize="11.5"
+                                     Foreground="{Binding CacheSizeBrush}"
+                                     TextAlignment="Right"
+                                     HorizontalAlignment="Stretch"
+                                     VerticalAlignment="Center" />
+
+                          <!-- Rectangular Status Tag -->
+                          <Border Grid.Column="5"
+                                  Background="{Binding StatusBgBrush}"
+                                  BorderBrush="{Binding StatusBorderBrush}"
+                                  BorderThickness="1"
+                                  CornerRadius="2"
+                                  Padding="6,2.5"
+                                  HorizontalAlignment="Right"
+                                  VerticalAlignment="Center">
+                            <TextBlock Text="{Binding StatusTag}"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="10"
+                                       FontWeight="Bold"
+                                       LetterSpacing="0.3"
+                                       Foreground="{Binding StatusFgBrush}" />
+                          </Border>
+                        </Grid>
+                      </Border>
+                    </Button>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+
+            <!-- Empty Filter Match State -->
+            <StackPanel IsVisible="{Binding ShowEmptyFilterMatch}"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Spacing="10"
+                        Margin="24">
+              <TextBlock Text="No installed games match the active filter."
+                         Foreground="#8D96A5"
+                         FontSize="13"
+                         HorizontalAlignment="Center" />
+              <Button Classes="wb-btn"
+                      Command="{Binding ResetFiltersCommand}"
+                      HorizontalAlignment="Center"
+                      Content="Reset Filters" />
+            </StackPanel>
+
+            <!-- Empty Library State -->
+            <StackPanel IsVisible="{Binding ShowEmptyLibrary}"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Spacing="10"
+                        Margin="24">
+              <TextBlock Text="No Windows/Proton games detected in Steam, Heroic, or Lutris."
+                         Foreground="#8D96A5"
+                         FontSize="13"
+                         HorizontalAlignment="Center" />
+              <Button Classes="wb-btn"
+                      Command="{Binding OpenDiagnoseCommand}"
+                      HorizontalAlignment="Center"
+                      Content="Inspect Library Paths" />
+            </StackPanel>
+          </Grid>
+        </Grid>
+
+        <!-- 1PX DRAGGABLE ARCHITECTURAL SPLITTER -->
+        <GridSplitter Grid.Column="1"
+                      Width="1"
+                      Background="#23272E"
+                      ResizeDirection="Columns" />
+
+        <!-- RIGHT PANE: DEDICATED GAME INSPECTOR -->
+        <Border Grid.Column="2" Background="#131519">
+          <Panel IsVisible="{Binding HasSelectedGame}">
+            <Grid DataContext="{Binding SelectedGame}"
+                  x:DataType="vm:GameRowViewModel"
+                  RowDefinitions="116,Auto,*">
+
+              <!-- Inspector Hero Stage -->
+              <Border Grid.Row="0"
+                      ClipToBounds="True"
+                      Background="#0D0F13"
+                      BorderBrush="#23272E"
+                      BorderThickness="0,0,0,1"
+                      ToolTip.Tip="{Binding Model.RawId}">
+                <Panel>
+                  <TextBlock Text="{Binding Monogram}"
+                             IsVisible="{Binding !HasHeroImage}"
+                             FontFamily="{StaticResource MonoFont}"
+                             FontSize="52"
+                             FontWeight="Bold"
+                             Foreground="#181C24"
+                             HorizontalAlignment="Right"
+                             VerticalAlignment="Center"
+                             Margin="0,0,20,0" />
+
+                  <Image Source="{Binding HeroImage}"
+                         IsVisible="{Binding HasHeroImage}"
+                         Stretch="UniformToFill"
+                         Opacity="0.62" />
+
+                  <!-- Vertical Bottom Scrim -->
+                  <Border>
+                    <Border.Background>
+                      <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
+                        <GradientStop Offset="0.0" Color="#35131519" />
+                        <GradientStop Offset="0.42" Color="#BA131519" />
+                        <GradientStop Offset="1.0" Color="#FF131519" />
+                      </LinearGradientBrush>
+                    </Border.Background>
+                  </Border>
+
+                  <!-- Left Text-Anchor Scrim for Bright Key Art -->
+                  <Border>
+                    <Border.Background>
+                      <LinearGradientBrush StartPoint="0%,50%" EndPoint="85%,50%">
+                        <GradientStop Offset="0.0" Color="#BD0F1115" />
+                        <GradientStop Offset="0.55" Color="#550F1115" />
+                        <GradientStop Offset="1.0" Color="#000F1115" />
+                      </LinearGradientBrush>
+                    </Border.Background>
+                  </Border>
+
+                  <!-- Bottom-Left Title Block -->
+                  <StackPanel VerticalAlignment="Bottom"
+                              Margin="15,0,15,10"
+                              Spacing="3">
+                    <TextBlock Text="{Binding InspectorSubtitle}"
+                               FontFamily="{StaticResource MonoFont}"
+                               FontSize="10"
+                               LetterSpacing="0.5"
+                               Foreground="#AEB6C4"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding Name}"
+                               FontSize="18"
+                               FontWeight="Bold"
+                               Foreground="#F6F8FC"
+                               MaxLines="2"
+                               TextWrapping="Wrap"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                </Panel>
+              </Border>
+
+              <!-- Primary Command Strip (Single-Row down to 900px; Smart CTA swap when Cached vs Needs Compile) -->
+              <Border Grid.Row="1"
+                      Background="#161920"
+                      BorderBrush="#23272E"
+                      BorderThickness="0,0,0,1"
+                      Padding="14,9">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <!-- Prominent Compile Button (when Stale / Uncompiled / +New PSOs) -->
+                  <Button Classes="wb-primary"
+                          IsVisible="{Binding IsCompileProminent}"
+                          Background="{Binding PrimaryButtonBg}"
+                          BorderBrush="{Binding PrimaryButtonBg}"
+                          IsEnabled="{Binding IsPrimaryEnabled}"
+                          Click="OnInspectorPrimaryClicked">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                      <Path Data="{StaticResource IconBolt}" Width="10.5" Height="11.5" Stretch="Uniform" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding PrimaryButtonText}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+
+                  <!-- Prominent Play Button (when already Cached & Verified!) -->
+                  <Button Classes="wb-primary"
+                          IsVisible="{Binding IsPlayProminent}"
+                          Background="#45B87C"
+                          BorderBrush="#45B87C"
+                          Foreground="#07120C"
+                          IsEnabled="{Binding IsPlayEnabled}"
+                          Click="OnInspectorPlayClicked">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                      <Path Data="{StaticResource IconPlay}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding PlayButtonText}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+
+                  <!-- Calm Secondary Re-Compile Button (when already Cached & Verified) -->
+                  <Button Classes="wb-btn"
+                          IsVisible="{Binding IsCompileSecondary}"
+                          IsEnabled="{Binding IsPrimaryEnabled}"
+                          Click="OnInspectorPrimaryClicked">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                      <Path Data="{StaticResource IconBolt}" Fill="#9AA2B0" Width="10" Height="11" Stretch="Uniform" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding PrimaryButtonText}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+
+                  <!-- Recorded Subset Compile -->
+                  <Button Classes="wb-btn"
+                          IsVisible="{Binding ShowRecordedOnlyButton}"
+                          IsEnabled="{Binding IsRecordedOnlyEnabled}"
+                          Click="OnInspectorRecordedOnlyClicked"
+                          ToolTip.Tip="Compile only captured gameplay pipelines (skips full static archive generation)">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                      <Path Data="{StaticResource IconTarget}" Stroke="#63B0DF" StrokeThickness="1.4" Width="11.5" Height="11.5" Stretch="Uniform" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding RecordedOnlyButtonText}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+
+                  <!-- Secondary Play Button (when Stale / Uncompiled) -->
+                  <Button Classes="wb-btn"
+                          IsVisible="{Binding IsPlaySecondary}"
+                          IsEnabled="{Binding IsPlayEnabled}"
+                          Click="OnInspectorPlayClicked">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                      <Path Data="{StaticResource IconPlay}" Fill="#45B87C" Width="9.5" Height="9.5" Stretch="Uniform" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding PlayButtonText}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                </StackPanel>
+              </Border>
+
+              <!-- Scrollable Inspector Body (Sized so 100% fits without scrolling at 1280x800 even with Callout + Dock open) -->
+              <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" AllowAutoHide="True">
+                <StackPanel Margin="0,0,0,8">
+
+                  <!-- Contextual Stale / Readiness Callout -->
+                  <Border IsVisible="{Binding HasAlertBanner}"
+                          Background="#1B160E"
+                          BorderBrush="#2C2314"
+                          BorderThickness="0,0,0,1">
+                    <Grid ColumnDefinitions="3,*">
+                      <Border Grid.Column="0" Background="#E0A538" />
+                      <StackPanel Grid.Column="1" Margin="12,8,14,8" Spacing="2">
+                        <TextBlock Text="{Binding AlertBannerTitle}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="Bold"
+                                   LetterSpacing="0.6"
+                                   Foreground="#E0A538" />
+                        <TextBlock Text="{Binding AlertBannerBody}"
+                                   FontSize="11.5"
+                                   Foreground="#D5DCE6"
+                                   TextWrapping="Wrap"
+                                   LineHeight="15.5" />
+                      </StackPanel>
+                    </Grid>
+                  </Border>
+
+                  <!-- 2x2 Architectural Telemetry Matrix -->
+                  <Grid ColumnDefinitions="*,1,*" RowDefinitions="Auto,1,Auto">
+                    <Border Grid.Row="0" Grid.Column="0" Padding="15,9">
+                      <StackPanel Spacing="2">
+                        <TextBlock Text="CACHE STATE"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="SemiBold"
+                                   LetterSpacing="0.6"
+                                   Foreground="#656D7C" />
+                        <TextBlock Text="{Binding DetailStatusLine}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{Binding StatusFgBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding LastCompiledSubText}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="10.5"
+                                   Foreground="#747D8C" />
+                      </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="0" Grid.Column="1" Background="#20242B" />
+
+                    <Border Grid.Row="0" Grid.Column="2" Padding="15,9">
+                      <StackPanel Spacing="2">
+                        <TextBlock Text="ON-DISK CACHE"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="SemiBold"
+                                   LetterSpacing="0.6"
+                                   Foreground="#656D7C" />
+                        <TextBlock Text="{Binding DetailCachePrimary}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="14.5"
+                                   FontWeight="Bold"
+                                   Foreground="#ECEFF4" />
+                        <TextBlock Text="{Binding DetailCacheSub}"
+                                   FontSize="10.5"
+                                   Foreground="#747D8C"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Height="1" Background="#20242B" />
+
+                    <Border Grid.Row="2" Grid.Column="0" Padding="15,9">
+                      <StackPanel Spacing="2">
+                        <TextBlock Text="RECORDED PIPELINES"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="SemiBold"
+                                   LetterSpacing="0.6"
+                                   Foreground="#656D7C" />
+                        <TextBlock Text="{Binding DetailRecordedPrimary}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="14.5"
+                                   FontWeight="Bold"
+                                   Foreground="#ECEFF4" />
+                        <TextBlock Text="{Binding DetailRecordedSub}"
+                                   FontSize="10.5"
+                                   Foreground="#747D8C"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="2" Grid.Column="1" Background="#20242B" />
+
+                    <Border Grid.Row="2" Grid.Column="2" Padding="15,9">
+                      <StackPanel Spacing="2">
+                        <TextBlock Text="{Binding WarmedOrEstimateLabel}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="SemiBold"
+                                   LetterSpacing="0.6"
+                                   Foreground="#656D7C" />
+                        <TextBlock Text="{Binding WarmedOrEstimateValue}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="14.5"
+                                   FontWeight="Bold"
+                                   Foreground="#ECEFF4" />
+                        <TextBlock Text="{Binding WarmedOrEstimateSub}"
+                                   FontSize="10.5"
+                                   Foreground="#747D8C"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+
+                  <Border Height="1" Background="#23272E" />
+
+                  <!-- Segmented Pipeline Coverage Meter -->
+                  <Border Padding="15,9" BorderBrush="#23272E" BorderThickness="0,0,0,1">
+                    <StackPanel Spacing="6">
+                      <Grid ColumnDefinitions="Auto,*">
+                        <TextBlock Grid.Column="0"
+                                   Text="PIPELINE COVERAGE"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="SemiBold"
+                                   LetterSpacing="0.6"
+                                   Foreground="#656D7C" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding CoverageLegendRight}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="10.5"
+                                   Foreground="#9AA2B0"
+                                   HorizontalAlignment="Right"
+                                   TextTrimming="CharacterEllipsis" />
+                      </Grid>
+
+                      <controls:SegmentedCoverageBar Height="6"
+                                                     PrimaryFraction="{Binding CoveragePrimaryFraction}"
+                                                     SecondaryFraction="{Binding CoverageSecondaryFraction}"
+                                                     SecondaryBrush="{Binding CoverageSecondaryBrush}" />
+
+                      <StackPanel Orientation="Horizontal" Spacing="14">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                          <Border Width="7" Height="7" Background="#63B0DF" VerticalAlignment="Center" />
+                          <TextBlock Text="Recorded PSOs" FontSize="10.5" Foreground="#838C9B" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                          <Border Width="7" Height="7" Background="{Binding CoverageSecondaryBrush}" VerticalAlignment="Center" />
+                          <TextBlock Text="Static Archive PSOs" FontSize="10.5" Foreground="#838C9B" />
+                        </StackPanel>
+                      </StackPanel>
+                    </StackPanel>
+                  </Border>
+
+                  <!-- Pipeline Recorder Control Bay -->
+                  <Border Padding="15,9" BorderBrush="#23272E" BorderThickness="0,0,0,1">
+                    <StackPanel Spacing="5">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                          <TextBlock Text="PIPELINE RECORDER"
+                                     FontFamily="{StaticResource MonoFont}"
+                                     FontSize="10"
+                                     FontWeight="SemiBold"
+                                     LetterSpacing="0.6"
+                                     Foreground="#DCE1EA"
+                                     VerticalAlignment="Center" />
+                          <Border Background="{Binding RecorderPillBg}"
+                                  BorderBrush="{Binding RecorderPillBorder}"
+                                  BorderThickness="1"
+                                  CornerRadius="2"
+                                  Padding="6,1.5"
+                                  VerticalAlignment="Center">
+                            <TextBlock Text="{Binding RecorderStatusPillText}"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="9.5"
+                                       FontWeight="Bold"
+                                       Foreground="{Binding RecorderPillFg}" />
+                          </Border>
+                        </StackPanel>
+
+                        <Button Grid.Column="1"
+                                Classes="wb-btn"
+                                Padding="10,3.5"
+                                IsEnabled="{Binding CanToggleRecorder}"
+                                Click="OnInspectorToggleRecorderClicked"
+                                Content="{Binding RecorderToggleActionText}" />
+                      </Grid>
+
+                      <TextBlock Text="Installs d3d12.dll beside the game binary to capture exact runtime PSOs while you play."
+                                 FontSize="11"
+                                 Foreground="#7E8694"
+                                 TextWrapping="Wrap"
+                                 LineHeight="15" />
+                    </StackPanel>
+                  </Border>
+
+                  <!-- Storage Paths & Cache Maintenance -->
+                  <Border Padding="15,9,15,6">
+                    <StackPanel Spacing="8">
+                      <TextBlock Text="PATHS &amp; MAINTENANCE"
+                                 FontFamily="{StaticResource MonoFont}"
+                                 FontSize="9.5"
+                                 FontWeight="SemiBold"
+                                 LetterSpacing="0.6"
+                                 Foreground="#656D7C" />
+
+                      <StackPanel Spacing="4">
+                        <Grid ColumnDefinitions="56,*">
+                          <TextBlock Grid.Column="0" Text="INSTALL" FontFamily="{StaticResource MonoFont}" FontSize="10" Foreground="#626977" VerticalAlignment="Center" />
+                          <TextBlock Grid.Column="1" Text="{Binding InstallPathDisplay}" ToolTip.Tip="{Binding Model.InstallPath}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#9AA2B0" TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                        <Grid ColumnDefinitions="56,*">
+                          <TextBlock Grid.Column="0" Text="BINARY" FontFamily="{StaticResource MonoFont}" FontSize="10" Foreground="#626977" VerticalAlignment="Center" />
+                          <TextBlock Grid.Column="1" Text="{Binding ExecutableName}" ToolTip.Tip="{Binding Model.ExecutablePath}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#9AA2B0" TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                        <Grid ColumnDefinitions="56,*" IsVisible="{Binding HasPrefixPath}">
+                          <TextBlock Grid.Column="0" Text="PREFIX" FontFamily="{StaticResource MonoFont}" FontSize="10" Foreground="#626977" VerticalAlignment="Center" />
+                          <TextBlock Grid.Column="1" Text="{Binding PrefixPathDisplay}" ToolTip.Tip="{Binding Model.PrefixPath}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#9AA2B0" TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                      </StackPanel>
+
+                      <Grid ColumnDefinitions="Auto,*,Auto,6,Auto" Margin="0,2,0,0">
+                        <Button Grid.Column="0" Classes="wb-btn" Padding="9,4.5" Click="OnInspectorOpenFolderClicked">
+                          <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Path Data="{StaticResource IconFolder}" Stroke="#9AA2B0" StrokeThickness="1.3" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                            <TextBlock Text="Open Folder" />
+                          </StackPanel>
+                        </Button>
+
+                        <Button Grid.Column="2"
+                                Classes="wb-btn"
+                                Padding="9,4.5"
+                                IsEnabled="{Binding CanClearCache}"
+                                Click="OnInspectorClearCacheClicked"
+                                ToolTip.Tip="Delete compiled GPU shader cache for this game while keeping your gameplay recording (useful after driver or Proton updates)">
+                          <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Path Data="{StaticResource IconTrash}" Stroke="#9AA2B0" StrokeThickness="1.3" Width="11" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+                            <TextBlock Text="Clear Cache" />
+                          </StackPanel>
+                        </Button>
+
+                        <Button Grid.Column="4"
+                                Classes="wb-danger"
+                                Padding="9,4.5"
+                                IsEnabled="{Binding CanResetGame}"
+                                Click="OnInspectorResetGameClicked"
+                                ToolTip.Tip="Full clean start: delete compiled cache, gameplay recording, work plan, and notes for this game (keeps Recorder armed/off)">
+                          <StackPanel Orientation="Horizontal" Spacing="5">
+                            <Path Data="{StaticResource IconRefresh}" Stroke="#D66262" StrokeThickness="1.3" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" />
+                            <TextBlock Text="Reset…" />
+                          </StackPanel>
+                        </Button>
+                      </Grid>
+                    </StackPanel>
+                  </Border>
+
+                </StackPanel>
+              </ScrollViewer>
+            </Grid>
+          </Panel>
+        </Border>
+      </Grid>
+
+      <!-- ROW 3: BOTTOM COMPILER TELEMETRY DOCK / QUIET STATUS FOOTER -->
+      <Panel Grid.Row="3">
+        <!-- Quiet Idle Status Bar -->
+        <Border IsVisible="{Binding IsIdleFooterVisible}"
+                Height="28"
+                Background="#0B0C0E"
+                BorderBrush="#23272E"
+                BorderThickness="0,1,0,0"
+                Padding="14,0">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding IdleFooterLeft}"
+                       FontFamily="{StaticResource MonoFont}"
+                       FontSize="11"
+                       Foreground="#858E9E"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Grid.Column="1"
+                       Text="{Binding IdleFooterRight}"
+                       FontFamily="{StaticResource MonoFont}"
+                       FontSize="10.5"
+                       Foreground="#768090"
+                       VerticalAlignment="Center"
+                       Margin="12,0,0,0" />
+          </Grid>
+        </Border>
+
+        <!-- Active Hardware Compiler Telemetry Dock (Top-Edge Progress Seam + Stop Button) -->
+        <Border IsVisible="{Binding IsDockActive}"
+                Background="#0D1015"
+                BorderBrush="#23272E"
+                BorderThickness="0,1,0,0">
+          <StackPanel>
+            <!-- Top-Edge Live Progress Track (Never clipped by rounded Linux compositor window corners) -->
+            <controls:SegmentedCoverageBar Height="3"
+                                           PrimaryFraction="{Binding DockFraction}"
+                                           PrimaryBrush="{Binding DockBarBrush}"
+                                           SecondaryFraction="0" />
+
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" Margin="14,7,14,8">
+              <Border Grid.Column="0"
+                      Background="{Binding DockStatusBg}"
+                      BorderBrush="{Binding DockStatusBorder}"
+                      BorderThickness="1"
+                      CornerRadius="2"
+                      Padding="6,2"
+                      Margin="0,0,10,0"
+                      VerticalAlignment="Center">
+                <TextBlock Text="{Binding DockStatusBadge}"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="10"
+                           FontWeight="Bold"
+                           LetterSpacing="0.5"
+                           Foreground="{Binding DockStatusFg}" />
+              </Border>
+
+              <TextBlock Grid.Column="1"
+                         Text="{Binding DockGameTitle}"
+                         FontWeight="Bold"
+                         FontSize="12.5"
+                         Foreground="#ECEFF4"
+                         VerticalAlignment="Center"
+                         Margin="0,0,10,0" />
+
+              <TextBlock Grid.Column="2"
+                         Text="{Binding DockPhaseText}"
+                         FontSize="12"
+                         Foreground="#9AA2B0"
+                         VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis"
+                         Margin="0,0,12,0" />
+
+              <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                <TextBlock Text="{Binding DockCountsText}"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="11.5"
+                           Foreground="#C8D0DC"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding DockRateText}"
+                           IsVisible="{Binding HasDockRate}"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="11.5"
+                           FontWeight="SemiBold"
+                           Foreground="#63B0DF"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding DockEtaText}"
+                           IsVisible="{Binding HasDockEta}"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="11.5"
+                           Foreground="#9AA2B0"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding DockPercentText}"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="12"
+                           FontWeight="Bold"
+                           Foreground="#ECEFF4"
+                           MinWidth="42"
+                           TextAlignment="Right"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+
+              <!-- Stop Button while compiling, Close button once complete -->
+              <StackPanel Grid.Column="4" Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center">
+                <Button Classes="wb-danger"
+                        IsVisible="{Binding IsDockCompiling}"
+                        Command="{Binding StopCompileCommand}"
+                        Padding="8,3"
+                        ToolTip.Tip="Stop active shader compilation">
+                  <StackPanel Orientation="Horizontal" Spacing="5">
+                    <Path Data="{StaticResource IconStop}" Fill="#D66262" Width="8.5" Height="8.5" Stretch="Uniform" VerticalAlignment="Center" />
+                    <TextBlock Text="Stop" FontSize="11" />
+                  </StackPanel>
+                </Button>
+
+                <Button Classes="wb-close"
+                        Width="24" Height="24"
+                        IsVisible="{Binding CanDismissDock}"
+                        Command="{Binding DismissDockCommand}"
+                        ToolTip.Tip="Dismiss compiler dock">
+                  <Path Data="{StaticResource IconClose}" Stroke="#8D96A5" StrokeThickness="1.4" Width="9" Height="9" Stretch="Uniform" />
+                </Button>
+              </StackPanel>
+            </Grid>
+          </StackPanel>
+        </Border>
+      </Panel>
+    </Grid>
+
+    <!-- ======================================================================= -->
+    <!-- IN-WINDOW ARCHITECTURAL MODAL LAYER (89% Scrim Covers Entire Window)    -->
+    <!-- ======================================================================= -->
+    <Border IsVisible="{Binding IsAnyModalOpen}"
+            Background="#E3060709"
+            PointerPressed="OnModalBackdropPressed">
+
+      <Panel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="28">
+
+        <!-- 1. SETTINGS MODAL -->
+        <Border IsVisible="{Binding IsSettingsModalOpen}"
+                Width="600"
+                MaxHeight="660"
+                Background="#14171C"
+                BorderBrush="#2E3440"
+                BorderThickness="1"
+                CornerRadius="2"
+                PointerPressed="OnModalDialogPressed">
+          <Grid RowDefinitions="42,*,Auto">
+            <Border Grid.Row="0" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,0">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="SETTINGS &amp; CACHE GOVERNANCE" FontFamily="{StaticResource MonoFont}" FontSize="11.5" FontWeight="Bold" LetterSpacing="0.8" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="wb-close" Command="{Binding CloseModalCommand}">
+                  <Path Data="{StaticResource IconClose}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="10" Height="10" Stretch="Uniform" />
+                </Button>
+              </Grid>
+            </Border>
+
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel>
+                <!-- Auto Record (Custom Industrial Hardware Switch — Zero Windows-11 Pill) -->
+                <Border Padding="16,14" BorderBrush="#20242C" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,16,0">
+                      <TextBlock Text="Record eligible games automatically" FontWeight="SemiBold" Foreground="#ECEFF4" />
+                      <TextBlock Text="Installs the D3D12 recorder on eligible games during library scans (anti-cheat titles are always skipped). Default: OFF."
+                                 FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="wb-switch"
+                            Classes.on="{Binding AutoRecordAllGames}"
+                            Command="{Binding ToggleAutoRecordSettingCommand}"
+                            VerticalAlignment="Center">
+                      <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center">
+                        <Border Grid.Column="0" Width="7" Height="13" CornerRadius="1"
+                                Background="{Binding AutoRecordLedBrush}"
+                                Margin="3,0,7,0" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding AutoRecordSwitchText}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="10.5"
+                                   FontWeight="Bold"
+                                   Foreground="{Binding AutoRecordSwitchFg}"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                  </Grid>
+                </Border>
+
+                <!-- Auto Compile on Exit -->
+                <Border Padding="16,14" BorderBrush="#20242C" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,16,0">
+                      <TextBlock Text="Compile automatically when game exits" FontWeight="SemiBold" Foreground="#ECEFF4" />
+                      <TextBlock Text="Imports newly recorded pipelines after gameplay and runs an incremental delta compile when no game is running. Default: OFF."
+                                 FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="wb-switch"
+                            Classes.on="{Binding AutoCompileOnExit}"
+                            Command="{Binding ToggleAutoCompileSettingCommand}"
+                            VerticalAlignment="Center">
+                      <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center">
+                        <Border Grid.Column="0" Width="7" Height="13" CornerRadius="1"
+                                Background="{Binding AutoCompileLedBrush}"
+                                Margin="3,0,7,0" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding AutoCompileSwitchText}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="10.5"
+                                   FontWeight="Bold"
+                                   Foreground="{Binding AutoCompileSwitchFg}"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                  </Grid>
+                </Border>
+
+                <!-- Max Cache Size (Bordered Segmented Form Control) -->
+                <Border Padding="16,14" BorderBrush="#20242C" BorderThickness="0,0,0,1">
+                  <StackPanel Spacing="10">
+                    <StackPanel Spacing="4">
+                      <TextBlock Text="Maximum GPU shader cache size" FontWeight="SemiBold" Foreground="#ECEFF4" />
+                      <TextBlock Text="Raises NVIDIA &amp; AMD Mesa driver cache caps so large UE5 titles never evict shaders, with automatic &lt;1.85 GB lock-free shard splitting on NVIDIA."
+                                 FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                    </StackPanel>
+                    <WrapPanel Orientation="Horizontal">
+                      <Border Background="#0D0F13" BorderBrush="#262B35" BorderThickness="1" CornerRadius="2" Padding="2" Margin="0,0,8,0">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                          <Button Classes="wb-seg" Classes.active="{Binding IsCachePreset10}" Command="{Binding SelectCachePreset10Command}" Content="10 GB (Default)" />
+                          <Button Classes="wb-seg" Classes.active="{Binding IsCachePreset25}" Command="{Binding SelectCachePreset25Command}" Content="25 GB" />
+                          <Button Classes="wb-seg" Classes.active="{Binding IsCachePreset50}" Command="{Binding SelectCachePreset50Command}" Content="50 GB" />
+                          <Button Classes="wb-seg" Classes.active="{Binding IsCachePreset100}" Command="{Binding SelectCachePreset100Command}" Content="100 GB" />
+                          <Button Classes="wb-seg" Classes.active="{Binding IsCustomMaxCache}" Command="{Binding SelectCacheCustomCommand}" Content="Custom…" />
+                        </StackPanel>
+                      </Border>
+                      <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding IsCustomMaxCache}" VerticalAlignment="Center">
+                        <TextBox Classes="wb-input" Width="64" FontFamily="{StaticResource MonoFont}" Text="{Binding CustomMaxCacheText, Mode=TwoWay}" LostFocus="OnCustomCacheLostFocus" KeyDown="OnCustomCacheKeyDown" />
+                        <TextBlock Text="GB (5–500)" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#7E8694" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Data & Crash Diagnostics -->
+                <Border Padding="16,14" BorderBrush="#20242C" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0">
+                      <TextBlock Text="Data &amp; Crash Logs" FontWeight="SemiBold" Foreground="#ECEFF4" />
+                      <TextBlock Text="Stored in ~/.local/share/shaderless" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#798292" />
+                      <TextBlock Text="{Binding CrashStatusSummary}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{Binding CrashStatusBrush}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <Button Classes="wb-btn" Command="{Binding OpenDataFolderCommand}" Content="Open Folder" />
+                      <Button Classes="wb-btn" IsEnabled="{Binding CanCopyCrashLog}" Command="{Binding CopyCrashLogCommand}" Content="{Binding CrashCopyLabel}" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <!-- Uninstalled Games Cleanup (CC1.9) -->
+                <Border Padding="16,14" BorderBrush="#20242C" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0">
+                      <TextBlock Text="Clean up uninstalled games" FontWeight="SemiBold" Foreground="#ECEFF4" />
+                      <TextBlock Text="Removes Shaderless-compiled caches, game-folder recorder/vkd3d leftovers, and recordings for uninstalled titles. Ignores untouched Steam caches, installed games, and user mods."
+                                 FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                      <TextBlock Text="{Binding CleanupSettingsSummaryText}"
+                                 FontFamily="{StaticResource MonoFont}"
+                                 FontSize="11"
+                                 Foreground="{Binding CleanupSettingsSummaryBrush}" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="wb-amber"
+                            Padding="11,5"
+                            Command="{Binding OpenCleanupModalCommand}"
+                            IsEnabled="{Binding CanOpenCleanupModal}"
+                            Content="Clean Up…"
+                            VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <!-- Global Purge -->
+                <Border Padding="16,14">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="3" Margin="0,0,12,0">
+                      <TextBlock Text="Purge all compiled caches" FontWeight="SemiBold" Foreground="#ECEFF4" />
+                      <TextBlock Text="Clears compiled GPU &amp; Steam shader caches across all games while preserving your recorded pipeline databases."
+                                 FontSize="12" Foreground="#88909E" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Classes="wb-danger" Command="{Binding RequestPurgeAllCachesCommand}" Content="Purge All…" VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </ScrollViewer>
+
+            <Border Grid.Row="2" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,1,0,0" Padding="16,9">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="~/.local/share/shaderless/settings.json" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#68707E" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="wb-primary" Padding="14,5" Command="{Binding CloseModalCommand}" Content="Done" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- 2. DIAGNOSTICS MODAL -->
+        <Border IsVisible="{Binding IsDiagnoseModalOpen}"
+                Width="760"
+                MaxHeight="640"
+                Background="#14171C"
+                BorderBrush="#2E3440"
+                BorderThickness="1"
+                CornerRadius="2"
+                PointerPressed="OnModalDialogPressed">
+          <Grid RowDefinitions="42,Auto,*,Auto">
+            <Border Grid.Row="0" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,0">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="LIBRARY DISCOVERY DIAGNOSTICS (NATIVE, XDG &amp; FLATPAK)" FontFamily="{StaticResource MonoFont}" FontSize="11.5" FontWeight="Bold" LetterSpacing="0.7" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="wb-close" Command="{Binding CloseModalCommand}">
+                  <Path Data="{StaticResource IconClose}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="10" Height="10" Stretch="Uniform" />
+                </Button>
+              </Grid>
+            </Border>
+
+            <Border Grid.Row="1" Background="#111419" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,10">
+              <StackPanel Spacing="4">
+                <Grid ColumnDefinitions="110,*">
+                  <TextBlock Grid.Column="0" Text="GPU DRIVER" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#5F6673" />
+                  <TextBlock Grid.Column="1" Text="{Binding DiagDriverSummary}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="#ECEFF4" TextTrimming="CharacterEllipsis" />
+                </Grid>
+                <Grid ColumnDefinitions="110,*">
+                  <TextBlock Grid.Column="0" Text="PROTON" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#5F6673" />
+                  <TextBlock Grid.Column="1" Text="{Binding DiagDefaultProton}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#9AA2B0" TextTrimming="CharacterEllipsis" />
+                </Grid>
+                <Grid ColumnDefinitions="110,*">
+                  <TextBlock Grid.Column="0" Text="CRASH LOG" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#5F6673" />
+                  <TextBlock Grid.Column="1" Text="{Binding DiagCrashSummary}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{Binding DiagCrashBrush}" TextTrimming="CharacterEllipsis" />
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+              <Panel>
+                <TextBlock IsVisible="{Binding IsDiagnoseLoading}"
+                           Text="Scanning launcher manifests and configuration roots…"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="12"
+                           Foreground="#8D96A5"
+                           Margin="18" />
+
+                <ItemsControl ItemsSource="{Binding DiagnosticSections}" IsVisible="{Binding !IsDiagnoseLoading}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:DiagSourceSection">
+                      <Border BorderBrush="#20242C" BorderThickness="0,0,0,1" Padding="16,12">
+                        <StackPanel Spacing="8">
+                          <Grid ColumnDefinitions="Auto,*">
+                            <TextBlock Grid.Column="0" Text="{Binding SourceName}" FontFamily="{StaticResource MonoFont}" FontWeight="Bold" FontSize="12" Foreground="#ECEFF4" />
+                            <TextBlock Grid.Column="1" Text="{Binding SummaryCounts}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#798292" HorizontalAlignment="Right" />
+                          </Grid>
+                          <TextBlock IsVisible="{Binding HasError}" Text="{Binding ErrorMessage}" Foreground="#E05555" FontSize="11.5" />
+                          <ItemsControl ItemsSource="{Binding Lines}">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate x:DataType="vm:DiagLineItem">
+                                <Grid ColumnDefinitions="66,*" Margin="0,2">
+                                  <TextBlock Grid.Column="0" Text="{Binding Tag}" FontFamily="{StaticResource MonoFont}" FontSize="10" FontWeight="Bold" Foreground="{Binding TagBrush}" VerticalAlignment="Top" Margin="0,1,0,0" />
+                                  <StackPanel Grid.Column="1" Spacing="1">
+                                    <TextBlock Text="{Binding Primary}" FontSize="11.5" Foreground="#D8DEE9" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding Secondary}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="#68707E" TextTrimming="CharacterEllipsis" />
+                                  </StackPanel>
+                                </Grid>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                        </StackPanel>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </Panel>
+            </ScrollViewer>
+
+            <Border Grid.Row="3" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,1,0,0" Padding="16,9">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Button Grid.Column="0" Classes="wb-btn" Command="{Binding OpenDataFolderCommand}" Content="Open Data Folder" />
+                <Button Grid.Column="2" Classes="wb-primary" Padding="14,5" Command="{Binding CloseModalCommand}" Content="Close" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- 3. WORKFLOW GUIDE MODAL -->
+        <Border IsVisible="{Binding IsGuideModalOpen}"
+                Width="600"
+                Background="#14171C"
+                BorderBrush="#2E3440"
+                BorderThickness="1"
+                CornerRadius="2"
+                PointerPressed="OnModalDialogPressed">
+          <Grid RowDefinitions="42,*,Auto">
+            <Border Grid.Row="0" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,0">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="SHADERLESS WORKFLOW BRIEF" FontFamily="{StaticResource MonoFont}" FontSize="11.5" FontWeight="Bold" LetterSpacing="0.8" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="wb-close" Command="{Binding CloseModalCommand}">
+                  <Path Data="{StaticResource IconClose}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="10" Height="10" Stretch="Uniform" />
+                </Button>
+              </Grid>
+            </Border>
+
+            <StackPanel Grid.Row="1" Margin="16,14" Spacing="12">
+              <TextBlock Text="Shaderless compiles DirectX 11 &amp; DirectX 12 pipelines directly into your NVIDIA or AMD Mesa driver cache via Proton ahead of time."
+                         FontSize="12.5" Foreground="#9AA2B0" TextWrapping="Wrap" LineHeight="18" />
+
+              <Border Background="#101216" BorderBrush="#23272E" BorderThickness="1" Padding="14,11">
+                <StackPanel Spacing="4">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="01 · Compile Shaders / Re-Compile" FontWeight="Bold" Foreground="#ECEFF4" />
+                    <TextBlock Grid.Column="1" Text="WHOLE ARCHIVE" FontFamily="{StaticResource MonoFont}" FontSize="10" Foreground="#45B87C" VerticalAlignment="Center" />
+                  </Grid>
+                  <TextBlock Text="Extracts shaders directly from game archives on disk and warms them before you launch — ready immediately for DirectX 11 and Unreal Engine 4 / 5."
+                             FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                </StackPanel>
+              </Border>
+
+              <Border Background="#101216" BorderBrush="#23272E" BorderThickness="1" Padding="14,11">
+                <StackPanel Spacing="4">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="02 · Arm Recorder → Play → Recorded" FontWeight="Bold" Foreground="#ECEFF4" />
+                    <TextBlock Grid.Column="1" Text="EXACT RUNTIME PSOS" FontFamily="{StaticResource MonoFont}" FontSize="10" Foreground="#63B0DF" VerticalAlignment="Center" />
+                  </Grid>
+                  <TextBlock Text="Logs exact D3D12 pipelines created during gameplay. Required first on engines without static archive readers (Unity DX12, RE Engine, Northlight), and ideal for fast rebuilds on 150+ GB UE5 titles."
+                             FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                </StackPanel>
+              </Border>
+
+              <Border Background="#101216" BorderBrush="#23272E" BorderThickness="1" Padding="14,11">
+                <StackPanel Spacing="4">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="03 · Optional Background Automation" FontWeight="Bold" Foreground="#ECEFF4" />
+                    <TextBlock Grid.Column="1" Text="SETTINGS" FontFamily="{StaticResource MonoFont}" FontSize="10" Foreground="#E0A538" VerticalAlignment="Center" />
+                  </Grid>
+                  <TextBlock Text="Enable Auto-Record and Auto-Compile on Exit in Settings so newly encountered pipelines compile incrementally after you quit a game."
+                             FontSize="12" Foreground="#88909E" TextWrapping="Wrap" LineHeight="17" />
+                </StackPanel>
+              </Border>
+            </StackPanel>
+
+            <Border Grid.Row="2" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,1,0,0" Padding="16,9">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Button Grid.Column="0" Classes="wb-btn" Command="{Binding OpenSettingsCommand}" Content="Open Settings" />
+                <Button Grid.Column="2" Classes="wb-primary" Padding="16,5" Command="{Binding CloseModalCommand}" Content="Continue" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- 4. SUPPORT MODAL -->
+        <Border IsVisible="{Binding IsSupportModalOpen}"
+                Width="600"
+                MaxHeight="650"
+                Background="#14171C"
+                BorderBrush="#2E3440"
+                BorderThickness="1"
+                CornerRadius="2"
+                PointerPressed="OnModalDialogPressed">
+          <Grid RowDefinitions="42,*,Auto">
+            <Border Grid.Row="0" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,0">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="SUPPORT SHADERLESS" FontFamily="{StaticResource MonoFont}" FontSize="11.5" FontWeight="Bold" LetterSpacing="0.8" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="wb-close" Command="{Binding CloseModalCommand}">
+                  <Path Data="{StaticResource IconClose}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="10" Height="10" Stretch="Uniform" />
+                </Button>
+              </Grid>
+            </Border>
+
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel Margin="16,14" Spacing="10">
+                <TextBlock Text="Shaderless is 100% free and open — no paywalls or locked features. If it eliminated stutter in your library, you can support development directly:"
+                           FontSize="12.5" Foreground="#9AA2B0" TextWrapping="Wrap" LineHeight="18" />
+
+                <ItemsControl ItemsSource="{Binding CryptoItems}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:CryptoSupportItem">
+                      <Border Background="#101216" BorderBrush="#23272E" BorderThickness="1" Padding="12,10" Margin="0,0,0,8">
+                        <StackPanel Spacing="6">
+                          <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0" Text="{Binding Coin}" FontWeight="SemiBold" FontSize="12.5" Foreground="#ECEFF4" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{Binding NetworkBgBrush}" BorderBrush="{Binding NetworkBorderBrush}" BorderThickness="1" CornerRadius="2" Padding="6,2">
+                              <TextBlock Text="{Binding Network}" FontFamily="{StaticResource MonoFont}" FontSize="10" FontWeight="Bold" Foreground="{Binding NetworkFgBrush}" />
+                            </Border>
+                          </Grid>
+                          <!-- Exact matched 30px height on address box and Copy button -->
+                          <Grid ColumnDefinitions="*,Auto">
+                            <Border Grid.Column="0" Height="30" Background="#0B0D10" BorderBrush="#23272E" BorderThickness="1" CornerRadius="2" Padding="8,0" Margin="0,0,8,0">
+                              <SelectableTextBlock Text="{Binding Address}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#C8D0DC" VerticalAlignment="Center" />
+                            </Border>
+                            <Button Grid.Column="1" Classes="wb-btn" Height="30" MinWidth="72" Padding="10,0" VerticalAlignment="Center" Click="OnCopyCryptoClicked">
+                              <TextBlock Text="{Binding CopyLabel}" FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding CopyFgBrush}" VerticalAlignment="Center" />
+                            </Button>
+                          </Grid>
+                        </StackPanel>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <Border Background="#1C160D" BorderBrush="#483619" BorderThickness="1" CornerRadius="2" Padding="12,8">
+                  <TextBlock Text="NETWORK CHECK: Send only the listed asset on the exact listed network (e.g. USDT must use TRON TRC-20, never ERC-20)."
+                             FontSize="11.5" Foreground="#E0A538" TextWrapping="Wrap" LineHeight="16" />
+                </Border>
+              </StackPanel>
+            </ScrollViewer>
+
+            <Border Grid.Row="2" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,1,0,0" Padding="16,9">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Button Grid.Column="0" Classes="wb-btn" Command="{Binding OpenGitHubCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="Star on GitHub" />
+                    <Path Data="{StaticResource IconExternal}" Stroke="#9AA2B0" StrokeThickness="1.3" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button Grid.Column="2" Classes="wb-primary" Padding="14,5" Command="{Binding CloseModalCommand}" Content="Close" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- 5. CONFIRM / ALERT DIALOG -->
+        <Border IsVisible="{Binding IsConfirmModalOpen}"
+                Width="460"
+                Background="#14171C"
+                BorderBrush="#323842"
+                BorderThickness="1"
+                CornerRadius="2"
+                PointerPressed="OnModalDialogPressed">
+          <Grid RowDefinitions="40,*,Auto">
+            <Border Grid.Row="0" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,0">
+              <TextBlock Text="{Binding ConfirmTitle}"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="11"
+                         FontWeight="Bold"
+                         LetterSpacing="0.7"
+                         Foreground="#ECEFF4"
+                         VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" />
+            </Border>
+
+            <Border Grid.Row="1" Padding="16,16">
+              <TextBlock Text="{Binding ConfirmBody}"
+                         FontSize="12.5"
+                         Foreground="#C8D0DC"
+                         TextWrapping="Wrap"
+                         LineHeight="18" />
+            </Border>
+
+            <Border Grid.Row="2" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,1,0,0" Padding="16,9">
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                <Button Classes="wb-btn"
+                        IsVisible="{Binding ShowConfirmCancelButton}"
+                        Command="{Binding CloseModalCommand}"
+                        Content="Cancel" />
+                <Button Classes="wb-primary"
+                        Background="{Binding ConfirmButtonBg}"
+                        BorderBrush="{Binding ConfirmButtonBg}"
+                        Foreground="{Binding ConfirmButtonFg}"
+                        Command="{Binding ConfirmAcceptCommand}"
+                        Content="{Binding ConfirmActionLabel}" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- 6. UNINSTALLED GAME CLEANUP MODAL (CC1.9) -->
+        <Border IsVisible="{Binding IsCleanupModalOpen}"
+                Width="620"
+                MaxHeight="620"
+                Background="#14171C"
+                BorderBrush="#2E3440"
+                BorderThickness="1"
+                CornerRadius="2"
+                PointerPressed="OnModalDialogPressed">
+          <Grid RowDefinitions="42,Auto,*,Auto">
+            <Border Grid.Row="0" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,0">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0"
+                           Text="UNINSTALLED GAME DATA CLEANUP"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="11.5"
+                           FontWeight="Bold"
+                           LetterSpacing="0.8"
+                           VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="wb-close" Command="{Binding CloseModalCommand}">
+                  <Path Data="{StaticResource IconClose}" Stroke="#9AA2B0" StrokeThickness="1.4" Width="10" Height="10" Stretch="Uniform" />
+                </Button>
+              </Grid>
+            </Border>
+
+            <Border Grid.Row="1" Background="#111419" BorderBrush="#23272E" BorderThickness="0,0,0,1" Padding="16,11">
+              <StackPanel Spacing="9">
+                <TextBlock Text="{Binding CleanupModalHeaderSummary}"
+                           FontFamily="{StaticResource MonoFont}"
+                           FontSize="11"
+                           FontWeight="Bold"
+                           LetterSpacing="0.5"
+                           Foreground="#E0A538" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <StackPanel Grid.Column="0" Spacing="2" Margin="0,0,14,0">
+                    <TextBlock Text="Include orphaned Steam compatdata prefixes"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="#DCE1EA" />
+                    <TextBlock Text="OFF by default. Keep OFF unless you are certain no local non-cloud save files remain inside those Wine/Proton prefixes."
+                               FontSize="11"
+                               Foreground="#88909E"
+                               TextWrapping="Wrap"
+                               LineHeight="15" />
+                  </StackPanel>
+                  <Button Grid.Column="1"
+                          Classes="wb-switch"
+                          Classes.on="{Binding IncludeOrphanedCompatData}"
+                          Command="{Binding ToggleIncludeCompatDataCommand}"
+                          VerticalAlignment="Center">
+                    <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center">
+                      <Border Grid.Column="0" Width="7" Height="13" CornerRadius="1"
+                              Background="{Binding IncludeCompatLedBrush}"
+                              Margin="3,0,7,0" />
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding IncludeCompatSwitchText}"
+                                 FontFamily="{StaticResource MonoFont}"
+                                 FontSize="10.5"
+                                 FontWeight="Bold"
+                                 Foreground="{Binding IncludeCompatSwitchFg}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+              <ItemsControl ItemsSource="{Binding OrphanedCleanupItems}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:OrphanedCleanupItemViewModel">
+                    <Border Padding="16,10" BorderBrush="#20242C" BorderThickness="0,0,0,1">
+                      <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto">
+                        <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="8" Margin="0,0,12,0">
+                          <TextBlock Text="{Binding DisplayName}"
+                                     FontSize="12.5"
+                                     FontWeight="SemiBold"
+                                     Foreground="#ECEFF4"
+                                     MaxWidth="330"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+                          <Border Background="#1B1F27"
+                                  BorderBrush="#2B313D"
+                                  BorderThickness="1"
+                                  CornerRadius="2"
+                                  Padding="5,1"
+                                  VerticalAlignment="Center">
+                            <TextBlock Text="{Binding SourceBadge}"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="9.5"
+                                       Foreground="#8B94A5" />
+                          </Border>
+                        </StackPanel>
+                        <TextBlock Grid.Row="0" Grid.Column="1"
+                                   Text="{Binding SizeText}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="12"
+                                   FontWeight="Bold"
+                                   Foreground="#E0A538"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
+                                   Margin="0,3,0,0"
+                                   Text="{Binding BreakdownText}"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="10.5"
+                                   Foreground="#7E8694"
+                                   TextTrimming="CharacterEllipsis" />
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+
+            <Border Grid.Row="3" Background="#0F1115" BorderBrush="#23272E" BorderThickness="0,1,0,0" Padding="16,9">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Button Grid.Column="0" Classes="wb-btn" Command="{Binding BackToSettingsFromCleanupCommand}" Content="Back to Settings" />
+                <Button Grid.Column="2"
+                        Classes="wb-danger"
+                        Padding="12,5"
+                        Command="{Binding ExecuteOrphanedCleanupCommand}"
+                        IsEnabled="{Binding CanExecuteCleanup}"
+                        Content="{Binding CleanupActionButtonLabel}" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Border>
+
+      </Panel>
+    </Border>
+  </Grid>
+</Window>

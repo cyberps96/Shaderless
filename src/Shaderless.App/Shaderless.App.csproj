@@ -5,10 +5,14 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Photino.NET" Version="4.0.16" />
+    <PackageReference Include="Avalonia" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.2" />
   </ItemGroup>
 
   <ItemGroup>
+    <AvaloniaResource Include="..\..\assets\shaderless-256.png" Link="Assets\shaderless.png" />
     <None Include="..\..\assets\shaderless-256.png" Link="shaderless.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
@@ -20,6 +24,9 @@
     <Product>Shaderless</Product>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <Version>0.4.0-beta</Version>
+    <RollForward>Major</RollForward>
   </PropertyGroup>
 
 </Project>

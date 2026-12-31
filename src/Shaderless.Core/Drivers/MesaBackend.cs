@@ -174,6 +174,8 @@ public class MesaBackend : IDriverBackend
         long totalSize = globalSize + steamSize;
         var status = (Directory.Exists(cachePath) || totalSize > 0) ? DriverCacheStatus.Healthy : DriverCacheStatus.DirectoryMissing;
         string? message = status == DriverCacheStatus.DirectoryMissing ? "Mesa shader cache directory not yet created." : null;
+        string? mesaSoSig = DriverFingerprint.ProbeMesaBuildSignature(_vendor);
+        string fingerprint = DriverFingerprint.BuildStamp(driverVersion, deviceName, mesaSoSig);
 
         return new DriverInfo(
             Vendor: _vendor,
@@ -187,11 +189,12 @@ public class MesaBackend : IDriverBackend
             SteamShaderCacheFilesCount: steamFiles,
             TotalCacheSizeBytes: totalSize,
             Status: status,
-            StatusMessage: message
+            StatusMessage: message,
+            DriverFingerprint: fingerprint
         );
     }
 
-    public async Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null)
+    public async Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null, string? installPath = null)
     {
         return await Task.Run(() =>
         {
@@ -200,7 +203,7 @@ public class MesaBackend : IDriverBackend
             string foundPath = string.Empty;
 
             string targetPath = source == GameSource.Steam
-                ? ProtonRunner.GetSteamShaderCachePath(gameId, null, prefixPath)
+                ? ProtonRunner.GetSteamShaderCachePath(gameId, installPath, prefixPath)
                 : ProtonRunner.GetNonSteamShaderCachePath(gameId, prefixPath);
 
             if (Directory.Exists(targetPath))
@@ -243,20 +246,24 @@ public class MesaBackend : IDriverBackend
         }
     }
 
-    public async Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default)
+    public async Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default, string? installPath = null)
     {
         await Task.Run(() =>
         {
             if (source == GameSource.Steam)
             {
-                string targetPath = ProtonRunner.GetSteamShaderCachePath(gameId, null, prefixPath);
+                string targetPath = ProtonRunner.GetSteamShaderCachePath(gameId, installPath, prefixPath);
                 if (Directory.Exists(targetPath))
                 {
                     string manifest = Path.Combine(targetPath, "installed-files.txt");
                     if (File.Exists(manifest))
                     {
                         foreach (var p in File.ReadAllLines(manifest).Where(l => l.Length > 0))
-                            try { File.Delete(p); } catch { }
+                        {
+                            try { if (File.Exists(p)) File.Delete(p); } catch { }
+                            if (p.EndsWith(".cache", StringComparison.OrdinalIgnoreCase))
+                                ProtonRunner.DeleteVkd3dWriteCompanionsCaseInsensitive(p);
+                        }
                     }
                     foreach (var subDir in Directory.GetDirectories(targetPath))
                     {
@@ -285,6 +292,8 @@ public class MesaBackend : IDriverBackend
                 }
             }
             Shaderless.Core.Games.RecorderManager.ClearWarmedKeys(gameId);
+            Shaderless.Core.Games.RecorderManager.SaveCompileNote(gameId, null);
+            new Shaderless.Core.Games.GameManager().RemoveGameState(gameId);
         }, cancellationToken);
     }
 
@@ -301,9 +310,25 @@ public class MesaBackend : IDriverBackend
                 var dirs = Directory.GetDirectories(steamShaderCache);
                 foreach (var dir in dirs)
                 {
-                    try { Directory.Delete(dir, true); } catch { }
+                    try
+                    {
+                        string manifest = Path.Combine(dir, "installed-files.txt");
+                        if (File.Exists(manifest))
+                        {
+                            foreach (var p in File.ReadAllLines(manifest).Where(l => l.Length > 0))
+                            {
+                                try { if (File.Exists(p)) File.Delete(p); } catch { }
+                                if (p.EndsWith(".cache", StringComparison.OrdinalIgnoreCase))
+                                    ProtonRunner.DeleteVkd3dWriteCompanionsCaseInsensitive(p);
+                            }
+                        }
+                        Directory.Delete(dir, true);
+                    }
+                    catch { }
                 }
             }
+            Shaderless.Core.Games.RecorderManager.ClearAllCompileMetadataKeepRecordings();
+            new Shaderless.Core.Games.GameManager().ClearAllGameStates();
         }, cancellationToken);
     }
 

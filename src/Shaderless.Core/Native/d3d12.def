@@ -16,8 +16,8 @@ EXPORTS
     D3D12PIXGetThreadInfo = stub_D3D12PIXGetThreadInfo @112
     D3D12PIXNotifyWakeFromFenceSignal = stub_D3D12PIXNotifyWakeFromFenceSignal @113
     D3D12PIXReportCounter = stub_D3D12PIXReportCounter @114
-    D3D12SerializeRootSignature = stub_D3D12SerializeRootSignature @115
-    D3D12SerializeVersionedRootSignature = stub_D3D12SerializeVersionedRootSignature @116
+    D3D12SerializeRootSignature = Proxy_D3D12SerializeRootSignature @115
+    D3D12SerializeVersionedRootSignature = Proxy_D3D12SerializeVersionedRootSignature @116
     GetBehaviorValue = stub_GetBehaviorValue         @117
     Shaderless_Stats                                 @200
     Shaderless_StartWarm                             @201

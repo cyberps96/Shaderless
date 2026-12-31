@@ -1,3 +1,4 @@
+using Shaderless.Core.Codecs;
 using Shaderless.Core.Drivers;
 using Shaderless.Core.Games;
 using Shaderless.Core.Models;
@@ -17,10 +18,12 @@ public class ShaderCompilerCoordinator
         _driverBackend = driverBackend;
     }
 
-    public static Shaderless.Engine.IEngineReader CreateAllEngineReaders(string appDataDir) =>
-        new Shaderless.Engine.Carved.EngineReaders(
+    public static Shaderless.Engine.IEngineReader CreateAllEngineReaders(string appDataDir)
+    {
+        NativeCodecs.EnsureInitialized();
+        return new Shaderless.Engine.Carved.EngineReaders(
             ("Unreal", new Shaderless.Engine.Unreal.UnrealReader(appDataDir)),
-            (Shaderless.Engine.FromSoft.FromSoftReader.Family, new Shaderless.Engine.FromSoft.FromSoftReader(appDataDir)),
+            (Shaderless.Engine.FromSoft.FromSoftReader.Family, new LinuxFromSoftReader(appDataDir)),
             (Shaderless.Engine.Unity.UnityReader.Family, new Shaderless.Engine.Unity.UnityReader()),
             (Shaderless.Engine.ReEngine.ReEngineReader.Family, new Shaderless.Engine.ReEngine.ReEngineReader(appDataDir)),
             (Shaderless.Engine.RedEngine.RedEngineReader.Family, new Shaderless.Engine.RedEngine.RedEngineReader()),
@@ -28,12 +31,26 @@ public class ShaderCompilerCoordinator
             (Shaderless.Engine.Northlight.NorthlightReader.Family, new Shaderless.Engine.Northlight.NorthlightReader()),
             (Shaderless.Engine.Carved.CarvedReader.Family, new Shaderless.Engine.Carved.CarvedReader())
         );
+    }
+
+    public const int HugeFileOnlyPlanThreshold = 250_000;
+
+    public sealed record HugePlanWarningInfo(
+        string GameId,
+        string GameName,
+        int PlannedPipelines,
+        TimeSpan EstimatedDuration,
+        long EstimatedDiskBytes);
 
     public async IAsyncEnumerable<CompilationProgress> CompileGameShadersAsync(
         GameInfo game,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default,
-        bool recordedOnly = false)
+        bool recordedOnly = false,
+        bool waitForGameExit = false,
+        Func<HugePlanWarningInfo, CancellationToken, Task<bool>>? confirmHugeFileOnlyPlanAsync = null,
+        Func<GameInfo, bool>? isGameRunning = null)
     {
+        var checkRunning = isGameRunning ?? (g => ProtonRunner.IsGameRunning(g));
         int estimatedTotal = game.TotalShadersEstimated > 0 ? game.TotalShadersEstimated : 5000;
 
         yield return new CompilationProgress(
@@ -70,7 +87,7 @@ public class ShaderCompilerCoordinator
         string workingDir = Path.Combine(appDataDir, "work", game.Id);
         Directory.CreateDirectory(workingDir);
 
-        // Resolve the real game / Shipping executable using Shaderless.Engine's GameFiles resolver
+        // Resolve the real game / Shipping / FromSoftware executable (skipping launcher stubs like start_protected_game.exe)
         string rawExe = !string.IsNullOrEmpty(game.ExecutablePath)
             ? game.ExecutablePath
             : (GameEngineDetector.FindExecutable(game.InstallPath) ?? "");
@@ -78,7 +95,7 @@ public class ShaderCompilerCoordinator
         {
             try
             {
-                string resolvedExe = Shaderless.Engine.Games.GameFiles.GameExe(game.InstallPath, rawExe);
+                string? resolvedExe = GameEngineDetector.ResolveRealGameExecutable(game.InstallPath, rawExe);
                 if (!string.IsNullOrEmpty(resolvedExe) && File.Exists(resolvedExe))
                 {
                     game = game with { ExecutablePath = resolvedExe };
@@ -87,7 +104,7 @@ public class ShaderCompilerCoordinator
             catch { }
         }
 
-        if (ProtonRunner.IsGameRunning(game))
+        if (checkRunning(game))
         {
             string runningMsg = $"{game.Name} is currently running. Please close the game before compiling so its cache files aren't locked.";
             yield return new CompilationProgress(
@@ -105,6 +122,24 @@ public class ShaderCompilerCoordinator
         }
 
         var driverInfo = await _driverBackend.GetDriverInfoAsync(cancellationToken);
+        if (driverInfo.RebootRequired)
+        {
+            string rebootMsg = driverInfo.RebootReason
+                ?? "GPU driver was updated on disk, but Linux has not rebooted yet. Reboot your system before compiling shaders.";
+            yield return new CompilationProgress(
+                GameId: game.Id,
+                GameName: game.Name,
+                ProcessedShaders: 0,
+                TotalShaders: estimatedTotal,
+                Percentage: 0,
+                CurrentAction: rebootMsg,
+                IsComplete: true,
+                Failed: true,
+                ErrorMessage: rebootMsg
+            );
+            yield break;
+        }
+
         var caps = GetVendorCaps(driverInfo.Vendor);
 
         RecorderManager.MigrateLegacyFiles(workingDir);
@@ -115,16 +150,21 @@ public class ShaderCompilerCoordinator
         string recDbPath = Path.Combine(workingDir, "shaderless.db");
         int threads = Math.Max(2, Environment.ProcessorCount);
 
-        string currentDriverVersion = driverInfo.DriverVersion;
+        string currentDriverVersion = driverInfo.EffectiveDriverStamp;
         string currentProtonStamp = ProtonRunner.GetProtonStamp(game);
         string currentGameBuildStamp = ProtonRunner.GetGameBuildStamp(game);
         string runtimeStamp = $"{currentDriverVersion}|{currentProtonStamp}";
 
-        var (existingBytes, _, _) = await _driverBackend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath);
+        if (game.Source == GameSource.Steam)
+        {
+            try { ProtonRunner.CleanupStrandedWrongLibrarySteamCache(game); } catch { }
+        }
+
+        var (existingBytes, _, _) = await _driverBackend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath, game.InstallPath);
         var (existingVerified, _) = ProtonRunner.VerifyCacheInstalled(game);
         bool cacheTruncated = driverInfo.Vendor == GpuVendor.Nvidia && ProtonRunner.IsNvidiaCacheTruncated(game);
         string? runtimeRebuildReason =
-            (string.Equals(game.StaleReason, "driver updated", StringComparison.Ordinal) ||
+            (DriverFingerprint.IsDriverOrGpuStaleReason(game.StaleReason) ||
              string.Equals(game.StaleReason, "Proton updated", StringComparison.Ordinal) ||
              string.Equals(game.StaleReason, "launch options changed", StringComparison.Ordinal) ||
              string.Equals(game.StaleReason, "cache truncated", StringComparison.Ordinal))
@@ -179,15 +219,20 @@ public class ShaderCompilerCoordinator
         bool prevSavedRecordedOnly = _gameManager.IsSavedAsRecordedOnly(game.Id);
         string? prevCompileNote = RecorderManager.LoadCompileNote(game.Id);
         var prevPlanHeader = TryReadPlanHeader(planBinPath);
-        bool prevWasFileOnlyPartial =
-            (prevPlanHeader is { Stats.Recorded: 0 }) ||
-            (!string.IsNullOrEmpty(prevCompileNote) && prevCompileNote.StartsWith("Partial:", StringComparison.Ordinal));
+        // Only force a one-time full static re-plan on state-dependent backends (AMD) when the initial unrecorded
+        // compile could only warm D3D11 shaders and generated 0 static DX12 pipelines. When static DX12 shaders
+        // were already compiled (e.g. 300k+ UE5 pipelines on NVIDIA), new recordings should only compile the
+        // newly recorded gameplay PSO delta instead of re-expanding 300k layout-multiplied synthetic variants.
+        bool prevMissedStaticDx12Generation =
+            !caps.StateIndependentCache &&
+            hasStore &&
+            prevPlanHeader is { Stats: { Recorded: 0, Generated: 0, D3D11Shaders: > 0 } };
 
         bool canFastIncrementalDelta =
             !recordedOnly &&
             canIncremental &&
             existingWarmedKeys.Count > 0 &&
-            !(prevWasFileOnlyPartial && hasStore) &&
+            !prevMissedStaticDx12Generation &&
             _gameManager.CanUseIncrementalRecordedDelta(
                 game.Id,
                 currentDriverVersion,
@@ -387,6 +432,11 @@ public class ShaderCompilerCoordinator
                 try { if (File.Exists(genDbPath)) File.Delete(genDbPath); } catch { }
                 try { if (File.Exists(workRehydratedPath)) File.Delete(workRehydratedPath); } catch { }
 
+                Shaderless.Engine.IEngineReader? activeReader = null;
+                Shaderless.Engine.EngineInfo? activeEngineInfo = null;
+                Shaderless.Engine.Planning.Planner? activePlanner = null;
+                Shaderless.Engine.Recording? activeRecording = null;
+
                 try
                 {
                     var reader = CreateAllEngineReaders(appDataDir);
@@ -438,12 +488,17 @@ public class ShaderCompilerCoordinator
                         var plan = await Task.Run(() => planner.Build(scsGame, engineInfo, index, recording, planCaps, workingDir, new Progress<string>(), cancellationToken, maximum: true), cancellationToken);
                         builtPlan = plan;
                         try { planCheck = planner.Check(scsGame, engineInfo, recording, planCaps); } catch { planCheck = null; }
-                        await Task.Run(() => planner.Materialize(plan, scsGame, engineInfo, reader, recording, workingDir, cancellationToken), cancellationToken);
                         plannedItems = (int)Math.Min(int.MaxValue, plan.Stats.Recorded + plan.Stats.Generated + plan.Stats.D3D11Shaders + plan.Stats.MiddlewareItems + plan.Stats.Variants);
                         if (plannedItems > 0)
                         {
                             estimatedTotal = plannedItems;
+                            RecorderManager.SavePlannedCount(game.Id, plannedItems);
                         }
+
+                        activeReader = reader;
+                        activeEngineInfo = engineInfo;
+                        activePlanner = planner;
+                        activeRecording = recording;
                     }
                 }
                 catch (OperationCanceledException)
@@ -453,6 +508,58 @@ public class ShaderCompilerCoordinator
                 catch (Exception ex)
                 {
                     extractError = ex.Message;
+                }
+
+                // Huge-plan warning gate (CC1.6): warn before materializing a multi-GB DB or starting a multi-hour warmer on an unrecorded file-only plan
+                if (builtPlan != null &&
+                    activePlanner != null &&
+                    activeReader != null &&
+                    activeEngineInfo != null &&
+                    confirmHugeFileOnlyPlanAsync != null &&
+                    !hasStore &&
+                    builtPlan.Stats.Recorded == 0 &&
+                    existingWarmedKeys.Count == 0 &&
+                    antiCheat == Shaderless.Engine.AntiCheat.None &&
+                    plannedItems > HugeFileOnlyPlanThreshold)
+                {
+                    var estDuration = TimeSpan.FromSeconds(Math.Max(60, plannedItems / 125.0));
+                    long estBytes = (long)plannedItems * 9_500L;
+
+                    yield return new CompilationProgress(
+                        GameId: game.Id,
+                        GameName: game.Name,
+                        ProcessedShaders: 0,
+                        TotalShaders: plannedItems,
+                        Percentage: 3.0,
+                        CurrentAction: $"Planned {plannedItems:N0} static archive pipelines — waiting for confirmation...",
+                        IsComplete: false,
+                        Failed: false,
+                        ErrorMessage: null
+                    );
+
+                    bool proceed = await confirmHugeFileOnlyPlanAsync(
+                        new HugePlanWarningInfo(game.Id, game.Name, plannedItems, estDuration, estBytes),
+                        cancellationToken);
+                    if (!proceed)
+                    {
+                        throw new OperationCanceledException("Cancelled huge file-only plan before materialization.", cancellationToken);
+                    }
+                }
+
+                if (builtPlan != null && activePlanner != null && activeReader != null && activeEngineInfo != null)
+                {
+                    try
+                    {
+                        await Task.Run(() => activePlanner.Materialize(builtPlan, scsGame, activeEngineInfo, activeReader, activeRecording, workingDir, cancellationToken), cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        extractError = ex.Message;
+                    }
                 }
 
                 // Fallback: if static archive extraction is unsupported or unavailable (e.g. CryEngine / KCD2, custom DX12 engines,
@@ -579,7 +686,9 @@ public class ShaderCompilerCoordinator
                 currentProtonStamp,
                 currentGameBuildStamp,
                 Shaderless.Engine.Planning.Planner.Version,
-                saveAsRecordedOnly);
+                saveAsRecordedOnly,
+                plannedTotalCount: savedCompiledCount,
+                gameName: game.Name);
 
             string upToDateMsg = $"Cache ready: 0 new pipelines ({alreadyWarmedCount:N0} already compiled, {FormatBytes(existingBytes)} on disk, cache verified)."
                 + (partialNote != null ? " " + partialNote : "");
@@ -619,6 +728,8 @@ public class ShaderCompilerCoordinator
         // helps the game after a recording replans it); only a driver / Proton change, or a cache near the size cap, starts clean.
         long maxCacheBytes = SettingsManager.Load().MaxCacheSizeBytes;
         bool preserveExistingCache = ShouldPreserveExistingCache(isIncrementalRun, runtimeRebuildReason, existingBytes, maxCacheBytes);
+        bool startsFromCleanCache = (!isIncrementalRun && !preserveExistingCache) || !string.IsNullOrEmpty(runtimeRebuildReason);
+        int batchCheckpointCount = 0;
 
         string warmHeader = isIncrementalRun
             ? $"Warming {unwarmedCount:N0} new pipelines (skipping {alreadyWarmedCount:N0} already compiled) across {threads} CPU threads..."
@@ -633,6 +744,51 @@ public class ShaderCompilerCoordinator
                     : preserveExistingCache
                         ? $"Warming GPU driver pipeline cache via Proton across {threads} CPU threads (keeping the existing {FormatBytes(existingBytes)} cache)..."
                         : $"Warming GPU driver pipeline cache via Proton across {threads} CPU threads...");
+
+        // Re-check whether the user relaunched the game during a long archive planning/materialization pass (CC1.10)
+        if (checkRunning(game))
+        {
+            if (waitForGameExit)
+            {
+                yield return new CompilationProgress(
+                    GameId: game.Id,
+                    GameName: game.Name,
+                    ProcessedShaders: 0,
+                    TotalShaders: estimatedTotal,
+                    Percentage: 4.5,
+                    CurrentAction: $"Paused: {game.Name} is running — waiting for game to exit before warming shaders...",
+                    IsComplete: false,
+                    Failed: false,
+                    ErrorMessage: null
+                );
+
+                while (checkRunning(game))
+                    await Task.Delay(3000, cancellationToken);
+                await Task.Delay(5000, cancellationToken);
+                while (checkRunning(game))
+                    await Task.Delay(3000, cancellationToken);
+            }
+            else
+            {
+                try { if (File.Exists(genDbPath)) File.Delete(genDbPath); } catch { }
+                try { if (File.Exists(workRehydratedPath)) File.Delete(workRehydratedPath); } catch { }
+                try { if (File.Exists(recDbPath)) File.Delete(recDbPath); } catch { }
+
+                string launchedMsg = $"{game.Name} was launched during shader planning. Close the game and click Compile to resume.";
+                yield return new CompilationProgress(
+                    GameId: game.Id,
+                    GameName: game.Name,
+                    ProcessedShaders: 0,
+                    TotalShaders: estimatedTotal,
+                    Percentage: 0,
+                    CurrentAction: launchedMsg,
+                    IsComplete: true,
+                    Failed: true,
+                    ErrorMessage: launchedMsg
+                );
+                yield break;
+            }
+        }
 
         // Run Proton-powered D3D12/DXR/D3D11 warmer
         yield return new CompilationProgress(
@@ -652,125 +808,229 @@ public class ShaderCompilerCoordinator
         {
             try
             {
-                bool ok = await ProtonRunner.RunWarmerAsync(
+                var res = await ProtonRunner.RunWarmerDetailedAsync(
                     game,
                     workingDir,
                     ev => channel.Writer.TryWrite(ev),
                     cancellationToken,
                     isIncrementalRun,
-                    preserveExistingCache: preserveExistingCache);
+                    preserveExistingCache: preserveExistingCache,
+                    onBatchCompleted: (slice, _, _) =>
+                    {
+                        if (slice.ExecutableKeys is { Count: > 0 })
+                        {
+                            bool firstCleanBatch = startsFromCleanCache && Interlocked.Increment(ref batchCheckpointCount) == 1;
+                            RecorderManager.SaveWarmedKeys(
+                                game,
+                                slice.ExecutableKeys,
+                                runtimeStamp,
+                                dbs: new[] { slice.BatchDbPath },
+                                mergeWithExistingWarmedSnapshot: !firstCleanBatch,
+                                replaceExistingKeys: firstCleanBatch);
+                        }
+                    },
+                    waitForGameExit: waitForGameExit,
+                    isGameRunning: checkRunning);
                 channel.Writer.Complete();
-                return ok;
+                return res;
             }
             catch (Exception ex)
             {
                 channel.Writer.Complete(ex);
-                return false;
+                return new WarmerRunResult(false, cancellationToken.IsCancellationRequested, false, 0, 0, 0, 0, 1);
             }
-        }, cancellationToken);
+        }, CancellationToken.None);
 
         int processed = 0;
         int succeeded = 0;
         int currentTotal = estimatedTotal;
         int failed = 0;
         string? lastError = null;
-        bool success = false;
+        bool wasCancelled = false;
+        WarmerRunResult warmerResult;
+
+        while (await WaitToReadOrCancelledAsync(channel.Reader, cancellationToken))
+        {
+            while (channel.Reader.TryRead(out var ev))
+            {
+                if (ev.Total.HasValue && ev.Total.Value > 0)
+                    currentTotal = ev.Total.Value;
+                if (ev.Failed.HasValue)
+                    failed = ev.Failed.Value;
+                if (ev.Done.HasValue)
+                {
+                    if (ev.Event == "done")
+                    {
+                        // warmer.cpp "done" event reports doneCount (succeeded), whereas "progress" reports processed (doneCount + failCount)
+                        succeeded = ev.Done.Value;
+                        processed = succeeded + failed;
+                    }
+                    else
+                    {
+                        processed = ev.Done.Value;
+                        succeeded = Math.Max(0, processed - failed);
+                    }
+                }
+                if (ev.Message != null)
+                    lastError = ev.Message;
+
+                if (ev.Event == "progress" &&
+                    channel.Reader.TryPeek(out var nextEv) &&
+                    nextEv.Event == "progress")
+                {
+                    // Skip obsolete intermediate progress ticks already superseded in the channel buffer.
+                    continue;
+                }
+
+                double pct = currentTotal > 0 ? Math.Min(99.0, (double)processed / currentTotal * 100.0) : 0;
+
+                string batchPrefix = ev.BatchCount is > 1 && ev.BatchIndex is > 0
+                    ? $"Batch {ev.BatchIndex} of {ev.BatchCount} — "
+                    : string.Empty;
+                string failSuffix = failed > 0 ? $", {failed:N0} failed" : "";
+                string pipeLabel = isIncrementalRun
+                    ? "new pipelines"
+                    : (recordedOnly ? "recorded pipelines" : "pipelines");
+                string actionMsg = ev.Event switch
+                {
+                    "init" => rebuildPrefix != null
+                        ? $"{batchPrefix}{rebuildPrefix} — initializing D3D12/D3D11 device across {ev.Threads ?? threads} CPU threads..."
+                        : $"{batchPrefix}Initializing D3D12/D3D11 device across {ev.Threads ?? threads} CPU threads...",
+                    "batch" => $"{batchPrefix}Preparing warmer batch ({processed:N0}/{currentTotal:N0}{failSuffix})...",
+                    "paused" => ev.Message ?? $"{batchPrefix}Paused — waiting for {game.Name} to exit...",
+                    "start" => rebuildPrefix != null
+                        ? $"{batchPrefix}{rebuildPrefix} — rebuilding full cache ({currentTotal:N0} pipelines)..."
+                        : $"{batchPrefix}Starting compilation of {currentTotal:N0} {pipeLabel}...",
+                    "progress" => rebuildPrefix != null
+                        ? $"{batchPrefix}{rebuildPrefix} — rebuilding full cache ({processed:N0}/{currentTotal:N0}{failSuffix})..."
+                        : $"{batchPrefix}Compiling {pipeLabel} into driver cache ({processed:N0}/{currentTotal:N0}{failSuffix})...",
+                    "done" => $"Completed compilation: {succeeded:N0} compiled{failSuffix}.",
+                    "error" => $"Warmer error: {ev.Message}",
+                    _ => rebuildPrefix != null
+                        ? $"{batchPrefix}{rebuildPrefix} — rebuilding full cache ({processed:N0}/{currentTotal:N0}{failSuffix})..."
+                        : $"{batchPrefix}Compiling {pipeLabel} ({processed:N0}/{currentTotal:N0}{failSuffix})..."
+                };
+
+                yield return new CompilationProgress(
+                    GameId: game.Id,
+                    GameName: game.Name,
+                    ProcessedShaders: processed,
+                    TotalShaders: currentTotal,
+                    Percentage: Math.Round(pct, 1),
+                    CurrentAction: actionMsg,
+                    IsComplete: false,
+                    Failed: ev.Event == "error",
+                    ErrorMessage: ev.Message,
+                    FailedShaders: failed
+                );
+            }
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+            wasCancelled = true;
 
         try
         {
-            while (await channel.Reader.WaitToReadAsync(cancellationToken))
-            {
-                while (channel.Reader.TryRead(out var ev))
-                {
-                    if (ev.Total.HasValue && ev.Total.Value > 0)
-                        currentTotal = ev.Total.Value;
-                    if (ev.Failed.HasValue)
-                        failed = ev.Failed.Value;
-                    if (ev.Done.HasValue)
-                    {
-                        if (ev.Event == "done")
-                        {
-                            // warmer.cpp "done" event reports doneCount (succeeded), whereas "progress" reports processed (doneCount + failCount)
-                            succeeded = ev.Done.Value;
-                            processed = succeeded + failed;
-                        }
-                        else
-                        {
-                            processed = ev.Done.Value;
-                            succeeded = Math.Max(0, processed - failed);
-                        }
-                    }
-                    if (ev.Message != null)
-                        lastError = ev.Message;
-
-                    double pct = currentTotal > 0 ? Math.Min(99.0, (double)processed / currentTotal * 100.0) : 0;
-
-                    string failSuffix = failed > 0 ? $", {failed:N0} failed" : "";
-                    string pipeLabel = isIncrementalRun
-                        ? "new pipelines"
-                        : (recordedOnly ? "recorded pipelines" : "pipelines");
-                    string actionMsg = ev.Event switch
-                    {
-                        "init" => rebuildPrefix != null
-                            ? $"{rebuildPrefix} — initializing D3D12/D3D11 device across {ev.Threads ?? threads} CPU threads..."
-                            : $"Initializing D3D12/D3D11 device across {ev.Threads ?? threads} CPU threads...",
-                        "start" => rebuildPrefix != null
-                            ? $"{rebuildPrefix} — rebuilding full cache ({currentTotal:N0} pipelines)..."
-                            : $"Starting compilation of {currentTotal:N0} {pipeLabel}...",
-                        "progress" => rebuildPrefix != null
-                            ? $"{rebuildPrefix} — rebuilding full cache ({processed:N0}/{currentTotal:N0}{failSuffix})..."
-                            : $"Compiling {pipeLabel} into driver cache ({processed:N0}/{currentTotal:N0}{failSuffix})...",
-                        "done" => $"Completed compilation: {succeeded:N0} compiled{failSuffix}.",
-                        "error" => $"Warmer error: {ev.Message}",
-                        _ => rebuildPrefix != null
-                            ? $"{rebuildPrefix} — rebuilding full cache ({processed:N0}/{currentTotal:N0}{failSuffix})..."
-                            : $"Compiling {pipeLabel} ({processed:N0}/{currentTotal:N0}{failSuffix})..."
-                    };
-
-                    yield return new CompilationProgress(
-                        GameId: game.Id,
-                        GameName: game.Name,
-                        ProcessedShaders: processed,
-                        TotalShaders: currentTotal,
-                        Percentage: Math.Round(pct, 1),
-                        CurrentAction: actionMsg,
-                        IsComplete: false,
-                        Failed: ev.Event == "error",
-                        ErrorMessage: ev.Message,
-                        FailedShaders: failed
-                    );
-                }
-            }
-
-            success = await warmerTask;
+            warmerResult = await warmerTask;
         }
-        finally
+        catch (OperationCanceledException)
         {
-            bool completedAll = currentTotal > 0 && processed >= currentTotal;
-            if (keysToSave.Count > 0 && (success || completedAll))
-            {
-                RecorderManager.SaveWarmedKeys(
-                    game,
-                    keysToSave,
-                    runtimeStamp,
-                    new[] { recDbPath, genDbPath },
-                    prebuiltWarmedSnapshot,
-                    mergeWithExistingWarmedSnapshot: mergeWarmedSnapshot);
-            }
-
-            // Clean up large temporary materialized DBs after warming & key persistence finish
-            try { if (File.Exists(genDbPath)) File.Delete(genDbPath); } catch { }
-            try { if (File.Exists(workRehydratedPath)) File.Delete(workRehydratedPath); } catch { }
-            if ((success || completedAll) && File.Exists(RecorderManager.WarmedKeysPath(game.Id)))
-            {
-                try { if (File.Exists(recDbPath)) File.Delete(recDbPath); } catch { }
-            }
+            wasCancelled = true;
+            warmerResult = new WarmerRunResult(false, true, false, processed, succeeded, failed, 0, 1);
         }
+        catch (Exception ex)
+        {
+            lastError ??= ex.Message;
+            warmerResult = new WarmerRunResult(false, false, false, processed, succeeded, failed, 0, 1);
+        }
+
+        bool cancelled = wasCancelled || cancellationToken.IsCancellationRequested || warmerResult.WasCancelled;
+        bool stoppedByRunningGame = warmerResult.StoppedBecauseGameRunning;
+        bool success = warmerResult.Success;
+        if (warmerResult.Processed > processed) processed = warmerResult.Processed;
+        if (warmerResult.Succeeded > succeeded) succeeded = warmerResult.Succeeded;
+        if (warmerResult.Failed > failed) failed = warmerResult.Failed;
+
+        bool completedAll = !cancelled && !stoppedByRunningGame && (success || (currentTotal > 0 && processed >= currentTotal));
+        if (keysToSave.Count > 0 && completedAll)
+        {
+            RecorderManager.SaveWarmedKeys(
+                game,
+                keysToSave,
+                runtimeStamp,
+                new[] { recDbPath, genDbPath },
+                prebuiltWarmedSnapshot,
+                mergeWithExistingWarmedSnapshot: mergeWarmedSnapshot || (!startsFromCleanCache && preserveExistingCache),
+                replaceExistingKeys: startsFromCleanCache && !mergeWarmedSnapshot);
+        }
+
+        // Clean up large temporary materialized DBs after warmer finishes packing & key persistence completes
+        try { if (File.Exists(genDbPath)) File.Delete(genDbPath); } catch { }
+        try { if (File.Exists(workRehydratedPath)) File.Delete(workRehydratedPath); } catch { }
+        try { if (File.Exists(recDbPath)) File.Delete(recDbPath); } catch { }
 
         // Verify newly compiled cache on disk and in the folders the game reads
-        var (cacheBytes, cacheFiles, cachePath) = await _driverBackend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath);
+        var (cacheBytes, cacheFiles, cachePath) = await _driverBackend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath, game.InstallPath);
         var (verifiedOnDisk, verifyDetail) = ProtonRunner.VerifyCacheInstalled(game);
         bool cacheVerified = verifiedOnDisk && cacheBytes > 0;
+
+        int grandPlanned = Math.Max(alreadyWarmedCount + currentTotal, alreadyWarmedCount + processed);
+
+        if (!completedAll)
+        {
+            int checkpointedKeys = RecorderManager.LoadWarmedKeys(game.Id, runtimeStamp).Count;
+            int warmedSoFar = checkpointedKeys > 0
+                ? checkpointedKeys
+                : Math.Max(alreadyWarmedCount, alreadyWarmedCount + succeeded);
+            if (grandPlanned <= warmedSoFar)
+                grandPlanned = Math.Max(warmedSoFar + 1, alreadyWarmedCount + Math.Max(currentTotal, 1));
+
+            string stoppedNote = stoppedByRunningGame
+                ? $"Stopped (partial — {warmedSoFar:N0} of {grandPlanned:N0} pipelines compiled; game was launched). Close the game and click Resume Compile to finish."
+                : (cancelled
+                    ? $"Stopped (partial — {warmedSoFar:N0} of {grandPlanned:N0} pipelines compiled). Click Resume Compile to continue from where you stopped."
+                    : $"Stopped (partial — {warmedSoFar:N0} of {grandPlanned:N0} pipelines compiled before warmer exited). Click Resume Compile to finish.");
+
+            if (cacheBytes > 0 || warmedSoFar > 0)
+            {
+                _gameManager.SaveGameStoppedPartial(
+                    game.Id,
+                    Math.Max(1, warmedSoFar),
+                    grandPlanned,
+                    currentDriverVersion,
+                    currentProtonStamp,
+                    currentGameBuildStamp,
+                    Shaderless.Engine.Planning.Planner.Version,
+                    saveAsRecordedOnly,
+                    game.Name);
+                RecorderManager.SaveCompileNote(game.Id, stoppedNote);
+            }
+
+            if (cancelled)
+            {
+                throw new OperationCanceledException("Shader compilation stopped by user.", cancellationToken);
+            }
+
+            double partialPct = currentTotal > 0 ? Math.Min(99.0, Math.Round((double)processed / currentTotal * 100.0, 1)) : 0;
+            string failMsg = (cacheBytes > 0 || warmedSoFar > 0)
+                ? stoppedNote
+                : (lastError ?? "Warmer process exited unexpectedly");
+
+            yield return new CompilationProgress(
+                GameId: game.Id,
+                GameName: game.Name,
+                ProcessedShaders: processed,
+                TotalShaders: currentTotal,
+                Percentage: partialPct,
+                CurrentAction: failMsg,
+                IsComplete: true,
+                Failed: true,
+                ErrorMessage: failMsg,
+                FailedShaders: failed,
+                CacheVerified: cacheVerified
+            );
+            yield break;
+        }
 
         int totalProcessed = processed > 0 ? processed : currentTotal;
         int compiledCount = succeeded > 0 ? succeeded : Math.Max(0, totalProcessed - failed);
@@ -780,21 +1040,20 @@ public class ShaderCompilerCoordinator
                 : (keysToSave.Count > 0 ? keysToSave.Count - failed : (compiledCount > 0 ? compiledCount : totalProcessed)))
             : (compiledCount > 0 ? compiledCount : totalProcessed);
 
-        if (success || processed > 0)
-        {
-            _gameManager.SaveGameCompiled(
-                game.Id,
-                totalCumulativeCompiled,
-                currentDriverVersion,
-                currentProtonStamp,
-                currentGameBuildStamp,
-                Shaderless.Engine.Planning.Planner.Version,
-                saveAsRecordedOnly);
-            RecorderManager.SaveCompileNote(game.Id, partialNote);
-        }
+        _gameManager.SaveGameCompiled(
+            game.Id,
+            totalCumulativeCompiled,
+            currentDriverVersion,
+            currentProtonStamp,
+            currentGameBuildStamp,
+            Shaderless.Engine.Planning.Planner.Version,
+            saveAsRecordedOnly,
+            plannedTotalCount: Math.Max(totalCumulativeCompiled, grandPlanned),
+            gameName: game.Name);
+        RecorderManager.SaveCompileNote(game.Id, partialNote);
 
         string finishMessage = FormatCompletionMessage(totalProcessed, failed, cacheBytes, cacheVerified, verifyDetail, alreadyWarmedCount)
-            + (partialNote != null && (success || processed > 0) ? " " + partialNote : "");
+            + (partialNote != null ? " " + partialNote : "");
 
         yield return new CompilationProgress(
             GameId: game.Id,
@@ -804,11 +1063,27 @@ public class ShaderCompilerCoordinator
             Percentage: 100.0,
             CurrentAction: finishMessage,
             IsComplete: true,
-            Failed: !success && processed == 0,
-            ErrorMessage: !success && processed == 0 ? (lastError ?? "Warmer process exited unexpectedly") : null,
+            Failed: false,
+            ErrorMessage: null,
             FailedShaders: failed,
             CacheVerified: cacheVerified
         );
+    }
+
+    private static async Task<bool> WaitToReadOrCancelledAsync(ChannelReader<WarmerEvent> reader, CancellationToken ct)
+    {
+        try
+        {
+            return await reader.WaitToReadAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Whether a full (non-incremental) compile keeps the cache already compiled for this same driver + Proton.
@@ -1077,8 +1352,10 @@ public class ShaderCompilerCoordinator
     {
         try
         {
-            // If all recorded PSOs are already warmed into the active cache, it is not a file-only compile
-            if (game.RecordedPsos > 0 && game.NewRecordedPsos == 0)
+            // Once any recorded gameplay PSOs have been warmed into the active cache (RecordedPsos > NewRecordedPsos),
+            // it is no longer a file-only compile even if work/<id>/plan.bin still holds the initial static plan header
+            // and a subsequent play session added new unwarmed recorded PSOs.
+            if (game.RecordedPsos > 0 && (game.NewRecordedPsos == 0 || game.RecordedPsos > game.NewRecordedPsos))
                 return null;
 
             string planBinPath = Path.Combine(RecorderManager.DataDir, "work", game.Id, "plan.bin");
@@ -1451,6 +1728,38 @@ public class ShaderCompilerCoordinator
             {
                 foreach (var kv in loaded)
                     _readinessCache[kv.Key] = kv.Value;
+            }
+        }
+        catch { }
+    }
+
+    internal static void RemoveReadinessEntriesForGame(string gameId) =>
+        RemoveReadinessEntriesForGames(new[] { gameId });
+
+    internal static void RemoveReadinessEntriesForGames(IEnumerable<string> gameIds)
+    {
+        try
+        {
+            var idSet = new HashSet<string>(gameIds.Where(id => !string.IsNullOrEmpty(id)), StringComparer.Ordinal);
+            if (idSet.Count == 0) return;
+
+            string dataDir = RecorderManager.DataDir;
+            lock (_readinessLock)
+            {
+                EnsureReadinessCacheLoadedNoLock(dataDir);
+                bool modified = false;
+                foreach (var key in _readinessCache.Keys.ToList())
+                {
+                    int pipe = key.IndexOf('|');
+                    string entryId = pipe > 0 ? key[..pipe] : key;
+                    if (idSet.Contains(entryId))
+                    {
+                        _readinessCache.Remove(key);
+                        modified = true;
+                    }
+                }
+                if (modified)
+                    SaveReadinessCacheNoLock(dataDir);
             }
         }
         catch { }

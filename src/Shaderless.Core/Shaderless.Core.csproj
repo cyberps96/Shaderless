@@ -7,7 +7,8 @@
     <Product>Shaderless</Product>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.3.0-beta</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>0.4.0-beta</Version>
   </PropertyGroup>
 
   <ItemGroup>

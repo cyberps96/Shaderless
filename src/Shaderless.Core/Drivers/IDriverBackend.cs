@@ -8,7 +8,7 @@ public interface IDriverBackend
     Task<DriverInfo> GetDriverInfoAsync(CancellationToken cancellationToken = default);
     Task ClearCacheAsync(CancellationToken cancellationToken = default);
     Task ClearAllCachesAsync(CancellationToken cancellationToken = default);
-    Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default);
+    Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default, string? installPath = null);
     string GetRecommendedEnvironmentVariables();
-    Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null);
+    Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null, string? installPath = null);
 }

@@ -58,7 +58,11 @@ public record GameInfo(
     string? ReadinessNote = null,        // scan-time readiness note on uncompiled cards
     string? LauncherRunner = null,       // Heroic store runner ("legendary", "sideload", "gog", "nile"), Lutris slug, or Manual runner path
     string? LaunchCommand = null,        // Manual game optional custom shell launch command (B4)
-    bool IsRunning = false               // true when the game's executable is currently running in /proc
+    bool IsRunning = false,              // true when the game's executable is currently running in /proc
+    string? HeroPath = null,             // Wide hero backdrop path (e.g. Steam library_hero.jpg or Heroic cover)
+    string? CompiledDriverVersion = null,// Display driver version the existing cache was built on (e.g. "615.78.08")
+    int PlannedShadersCount = 0,         // Exact planned pipeline count once known from plan.bin / saved state
+    bool IsStoppedPartial = false        // True when the active cache was stopped or exited before finishing all planned pipelines
 )
 {
     public string RawId => Id.StartsWith("flatpak_", StringComparison.OrdinalIgnoreCase) ? Id["flatpak_".Length..] : Id;

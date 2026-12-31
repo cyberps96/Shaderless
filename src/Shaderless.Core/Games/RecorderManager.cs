@@ -21,6 +21,41 @@ public static class RecorderManager
     public static string GameDir(string gameId) => Path.Combine(DataDir, "games", Sanitize(gameId));
     public static string RecordingPath(string gameId) => Path.Combine(GameDir(gameId), "recording.db");
     public static string CompileNotePath(string gameId) => Path.Combine(GameDir(gameId), "compile-note.txt");
+    public static string PlannedCountPath(string gameId) => Path.Combine(GameDir(gameId), "planned-count.txt");
+
+    /// <summary>Persists the exact planned pipeline count once known (null or &lt;= 0 removes it).</summary>
+    public static void SavePlannedCount(string gameId, int? count)
+    {
+        try
+        {
+            string path = PlannedCountPath(gameId);
+            if (!count.HasValue || count.Value <= 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+            Directory.CreateDirectory(GameDir(gameId));
+            File.WriteAllText(path, count.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        catch { }
+    }
+
+    public static int LoadPlannedCount(string gameId)
+    {
+        try
+        {
+            string path = PlannedCountPath(gameId);
+            if (!File.Exists(path)) return 0;
+            string raw = File.ReadAllText(path).Trim();
+            return int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int n) && n > 0
+                ? n
+                : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
 
     /// <summary>Remembers a note about the last compile (null removes it), shown on the game's card while its cache exists.</summary>
     public static void SaveCompileNote(string gameId, string? note)
@@ -79,26 +114,39 @@ public static class RecorderManager
             string legacyArmed = Path.Combine(dir, "scskiller.armed");
             string legacyIni = Path.Combine(dir, "scskiller.ini");
             bool hasLegacyConfigs = File.Exists(legacyArmed) || File.Exists(legacyIni);
-            if (File.Exists(dll) && ShaderEngine.IsOurProxy(dll) && (hasLegacyConfigs || ShaderEngine.IsLegacyProxy(dll)))
+            if (File.Exists(dll) && ShaderEngine.IsOurProxy(dll) && ProxySource() is { } src)
             {
-                bool inUse = IsFileOpenByExternalProcess(dll) || IsFileMappedByExternalProcess(dll);
-                if (!inUse && ProxySource() is { } src)
+                bool needsDllUpgrade = hasLegacyConfigs || ShaderEngine.IsLegacyProxy(dll) || IsRealPeProxyOutdated(dll, src);
+                string dxgi = Path.Combine(dir, "dxgi.dll");
+                string? dxgiSrc = DxgiProxySource();
+                bool needsDxgiUpgrade = dxgiSrc != null && File.Exists(dxgi) && ShaderEngine.IsOurProxy(dxgi) &&
+                                        (hasLegacyConfigs || ShaderEngine.IsLegacyProxy(dxgi) || IsRealPeProxyOutdated(dxgi, dxgiSrc));
+
+                if (needsDllUpgrade || needsDxgiUpgrade)
                 {
-                    ReplaceFileAtomically(src, dll);
-                    var dxgi = Path.Combine(dir, "dxgi.dll");
-                    if (File.Exists(dxgi) && ShaderEngine.IsOurProxy(dxgi) && DxgiProxySource() is { } dxgiSrc)
+                    bool dllInUse = IsFileOpenByExternalProcess(dll) || IsFileMappedByExternalProcess(dll);
+                    if (needsDllUpgrade && !dllInUse)
                     {
-                        ReplaceFileAtomically(dxgiSrc, dxgi);
+                        ReplaceFileAtomically(src, dll);
                     }
-                    if (File.Exists(legacyIni))
+                    if (needsDxgiUpgrade && dxgiSrc != null)
                     {
-                        ReplaceTextAtomically(Path.Combine(dir, "shaderless.ini"), IniText);
-                        File.Delete(legacyIni);
+                        bool dxgiInUse = IsFileOpenByExternalProcess(dxgi) || IsFileMappedByExternalProcess(dxgi);
+                        if (!dxgiInUse)
+                            ReplaceFileAtomically(dxgiSrc, dxgi);
                     }
-                    if (File.Exists(legacyArmed))
+                    if (!dllInUse)
                     {
-                        ReplaceTextAtomically(Path.Combine(dir, "shaderless.armed"), "[shaderless]\r\narmed=1\r\n");
-                        File.Delete(legacyArmed);
+                        if (File.Exists(legacyIni))
+                        {
+                            ReplaceTextAtomically(Path.Combine(dir, "shaderless.ini"), IniText);
+                            File.Delete(legacyIni);
+                        }
+                        if (File.Exists(legacyArmed))
+                        {
+                            ReplaceTextAtomically(Path.Combine(dir, "shaderless.armed"), "[shaderless]\r\narmed=1\r\n");
+                            File.Delete(legacyArmed);
+                        }
                     }
                 }
             }
@@ -116,6 +164,32 @@ public static class RecorderManager
                     File.Move(legacyPath, currentPath, overwrite: false);
             }
             catch { }
+        }
+    }
+
+    private static bool IsRealPeProxyOutdated(string installedPath, string sourcePath)
+    {
+        try
+        {
+            var instFi = new FileInfo(installedPath);
+            var srcFi = new FileInfo(sourcePath);
+            if (!instFi.Exists || !srcFi.Exists || instFi.Length < 4096)
+                return false;
+
+            using (var fs = File.OpenRead(installedPath))
+            {
+                if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z')
+                    return false;
+            }
+
+            if (instFi.Length != srcFi.Length)
+                return true;
+
+            return !File.ReadAllBytes(installedPath).AsSpan().SequenceEqual(File.ReadAllBytes(sourcePath));
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -658,6 +732,28 @@ public static class RecorderManager
         catch { }
     }
 
+    public static string? TryReadWarmedDriverVersion(string gameId)
+    {
+        try
+        {
+            string path = WarmedKeysPath(gameId);
+            if (!File.Exists(path)) return null;
+            using var sr = new StreamReader(path);
+            string? firstLine = sr.ReadLine();
+            if (string.IsNullOrEmpty(firstLine) || !firstLine.StartsWith("#STAMP:", StringComparison.Ordinal))
+                return null;
+            string savedStamp = firstLine["#STAMP:".Length..].Trim();
+            int firstPipe = savedStamp.IndexOf('|');
+            if (firstPipe <= 0) return null;
+            string display = Drivers.DriverFingerprint.ExtractDisplayVersion(savedStamp[..firstPipe]);
+            return string.IsNullOrEmpty(display) || string.Equals(display, "Unknown", StringComparison.OrdinalIgnoreCase) ? null : display;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static string? GetWarmedStampMismatchReason(string gameId, string? currentDriverVersion, string? currentProtonStamp)
     {
         try
@@ -677,13 +773,10 @@ public static class RecorderManager
             string savedDriver = savedStamp[..firstPipe];
             string savedProton = savedStamp[(firstPipe + 1)..];
 
-            if (!string.IsNullOrEmpty(savedDriver) &&
-                !string.IsNullOrEmpty(currentDriverVersion) &&
-                !string.Equals(savedDriver, "Unknown", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(currentDriverVersion, "Unknown", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(savedDriver, currentDriverVersion, StringComparison.Ordinal))
+            string? driverOrGpuDiff = Drivers.DriverFingerprint.CompareStamps(savedDriver, currentDriverVersion);
+            if (driverOrGpuDiff != null)
             {
-                return "driver updated";
+                return driverOrGpuDiff;
             }
 
             string? protonOrLaunchDiff = Drivers.ProtonRunner.CompareProtonStamps(savedProton, currentProtonStamp);
@@ -922,14 +1015,17 @@ public static class RecorderManager
         string runtimeStamp,
         IEnumerable<string>? dbs = null,
         byte[]? prebuiltWarmedSnapshot = null,
-        bool mergeWithExistingWarmedSnapshot = false)
+        bool mergeWithExistingWarmedSnapshot = false,
+        bool replaceExistingKeys = false)
     {
         try
         {
             string gameDir = GameDir(game.Id);
             Directory.CreateDirectory(gameDir);
 
-            var combined = LoadWarmedKeys(game.Id, runtimeStamp);
+            var combined = replaceExistingKeys
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : LoadWarmedKeys(game.Id, runtimeStamp);
             foreach (var k in newKeys)
             {
                 if (!string.IsNullOrWhiteSpace(k))
@@ -990,6 +1086,65 @@ public static class RecorderManager
             {
                 string exeWarmed = Path.Combine(dir, Recordings.WarmedFile);
                 if (File.Exists(exeWarmed)) File.Delete(exeWarmed);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Clears compiled pipeline metadata (<c>warmed-keys.txt</c>, <c>shaderless.warmed</c>, <c>compile-note.txt</c>,
+    /// <c>planned-count.txt</c>) for every tracked game while strictly keeping gameplay recordings (<c>recording.db</c>) and <c>aes.key</c>.</summary>
+    public static void ClearAllCompileMetadataKeepRecordings()
+    {
+        try
+        {
+            string gamesRoot = Path.Combine(DataDir, "games");
+            if (Directory.Exists(gamesRoot))
+            {
+                foreach (var dir in Directory.EnumerateDirectories(gamesRoot))
+                {
+                    foreach (var fileName in new[] { "warmed-keys.txt", Recordings.WarmedFile, "scskiller.warmed", "compile-note.txt", "planned-count.txt" })
+                    {
+                        string p = Path.Combine(dir, fileName);
+                        try
+                        {
+                            if (File.Exists(p)) File.Delete(p);
+                            _warmedFileCache.TryRemove(Path.GetFullPath(p), out _);
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            string dataDir = DataDir;
+            lock (_countsCacheLock)
+            {
+                EnsureCountsCacheLoadedNoLock(dataDir);
+                if (_countsCache.Count > 0)
+                {
+                    _countsCache.Clear();
+                    SaveCountsCacheNoLock(dataDir);
+                }
+            }
+        }
+        catch { }
+    }
+
+    internal static void RemoveCountsCacheKeys(IEnumerable<string> gameIds)
+    {
+        try
+        {
+            string dataDir = DataDir;
+            lock (_countsCacheLock)
+            {
+                EnsureCountsCacheLoadedNoLock(dataDir);
+                bool modified = false;
+                foreach (var id in gameIds)
+                {
+                    if (_countsCache.Remove(id))
+                        modified = true;
+                }
+                if (modified)
+                    SaveCountsCacheNoLock(dataDir);
             }
         }
         catch { }
@@ -1602,7 +1757,11 @@ public static class RecorderManager
         return keptKeys.Count;
     }
 
-    public sealed record WarmerBatchSlice(string BatchDbPath, int SkipPrefixCount, int ExecutableItemCount);
+    public sealed record WarmerBatchSlice(
+        string BatchDbPath,
+        int SkipPrefixCount,
+        int ExecutableItemCount,
+        IReadOnlyList<string>? ExecutableKeys = null);
 
     public static int CountExecutableItems(string recDbPath, string genDbPath)
     {
@@ -1708,10 +1867,12 @@ public static class RecorderManager
             var chunkRecKeys = new HashSet<string>(StringComparer.Ordinal);
             var chunkPlan = new List<PsoDb.Rec>();
             var chunk11 = new List<PsoDb.Rec>();
+            var sliceKeys = new List<string>(count);
 
             for (int i = 0; i < count; i++)
             {
                 var item = allExecutable[offset + i];
+                sliceKeys.Add(item.Key);
                 if (item.Tag is 'G' or 'C' or 'S' or 'R' or 'A')
                 {
                     chunkRecs.Add(item);
@@ -1817,7 +1978,8 @@ public static class RecorderManager
             slices.Add(new WarmerBatchSlice(
                 BatchDbPath: batchDbPath,
                 SkipPrefixCount: depTemplates.Count,
-                ExecutableItemCount: chunkRecs.Count + chunkPlan.Count + chunk11.Count));
+                ExecutableItemCount: chunkRecs.Count + chunkPlan.Count + chunk11.Count,
+                ExecutableKeys: sliceKeys));
             batchIndex++;
         }
 

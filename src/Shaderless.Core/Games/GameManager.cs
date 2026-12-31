@@ -123,7 +123,7 @@ public class GameManager
 
             if (onlyNeedsCompile)
             {
-                bool needsAction = g.State != CacheState.Cached || g.NewRecordedPsos > 0;
+                bool needsAction = g.State != CacheState.Cached || g.IsStoppedPartial || g.NewRecordedPsos > 0;
                 if (!needsAction) return false;
             }
 
@@ -151,13 +151,10 @@ public class GameManager
         string? currentBuild,
         DateTime? compiledAt = null)
     {
-        if (!string.IsNullOrEmpty(savedDriver) &&
-            !string.IsNullOrEmpty(currentDriver) &&
-            !string.Equals(savedDriver, "Unknown", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(currentDriver, "Unknown", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(savedDriver, currentDriver, StringComparison.Ordinal))
+        string? driverOrGpuDiff = DriverFingerprint.CompareStamps(savedDriver, currentDriver);
+        if (driverOrGpuDiff != null)
         {
-            return "driver updated";
+            return driverOrGpuDiff;
         }
 
         string? protonOrLaunchDiff = ProtonRunner.CompareProtonStamps(savedProton, currentProton);
@@ -200,13 +197,13 @@ public class GameManager
         bool statesModified = false;
         var stateSync = new object();
         var settings = Shaderless.Core.SettingsManager.Load();
-        string? currentDriverVersion = preloadedDriverInfo?.DriverVersion;
+        string? currentDriverVersion = preloadedDriverInfo?.EffectiveDriverStamp;
         if (currentDriverVersion == null)
         {
             try
             {
                 var dInfo = await driverBackend.GetDriverInfoAsync(cancellationToken);
-                currentDriverVersion = dInfo.DriverVersion;
+                currentDriverVersion = dInfo.EffectiveDriverStamp;
             }
             catch { }
         }
@@ -225,7 +222,7 @@ public class GameManager
             async (index, _) =>
             {
                 var g = games[index];
-                var (cacheBytes, cacheFiles, _) = await driverBackend.GetGameCacheStatsAsync(g.Id, g.Source, g.PrefixPath);
+                var (cacheBytes, cacheFiles, _) = await driverBackend.GetGameCacheStatsAsync(g.Id, g.Source, g.PrefixPath, g.InstallPath);
 
                 // PHYSICAL ON-DISK BYTES ARE THE ONLY SOURCE OF TRUTH.
                 // If bytes are 0, it is NEVER cached, regardless of any state file.
@@ -233,6 +230,22 @@ public class GameManager
                 int compiledCount;
                 DateTime? compiledAt;
                 string? staleReason = null;
+                string? compiledDriverDisplay = null;
+                bool isStoppedPartial = false;
+
+                int knownPlannedCount = RecorderManager.LoadPlannedCount(g.Id);
+                if (knownPlannedCount <= 0)
+                {
+                    var planHdr = Shaderless.Core.Pipelines.ShaderCompilerCoordinator.TryReadPlanHeader(
+                        Path.Combine(RecorderManager.DataDir, "work", g.Id, "plan.bin"));
+                    if (planHdr != null)
+                    {
+                        long totalPlanned = planHdr.Stats.Recorded + planHdr.Stats.Generated + planHdr.Stats.D3D11Shaders +
+                                            planHdr.Stats.MiddlewareItems + planHdr.Stats.Variants;
+                        if (totalPlanned > 0)
+                            knownPlannedCount = (int)Math.Min(int.MaxValue, totalPlanned);
+                    }
+                }
 
                 if (cacheBytes > 0 && ProtonRunner.HasShaderlessCompiledArtifacts(g))
                 {
@@ -247,8 +260,14 @@ public class GameManager
 
                     if (rec != null)
                     {
-                        compiledCount = rec.CompiledCount > 0 ? rec.CompiledCount : g.TotalShadersEstimated;
+                        if (rec.PlannedTotalCount is > 0)
+                            knownPlannedCount = Math.Max(knownPlannedCount, rec.PlannedTotalCount.Value);
+
+                        compiledCount = rec.CompiledCount > 0 ? rec.CompiledCount : (knownPlannedCount > 0 ? knownPlannedCount : g.TotalShadersEstimated);
                         compiledAt = rec.CompiledAt;
+                        compiledDriverDisplay = DriverFingerprint.ExtractDisplayVersion(rec.DriverVersion);
+                        if (string.IsNullOrEmpty(compiledDriverDisplay))
+                            compiledDriverDisplay = RecorderManager.TryReadWarmedDriverVersion(g.Id);
 
                         staleReason = EvaluateStaleReason(
                             rec.DriverVersion,
@@ -262,7 +281,21 @@ public class GameManager
                             ?? ProtonRunner.GetRuntimeCacheStampMismatchReason(g)
                             ?? (driverBackend.Vendor == GpuVendor.Nvidia && ProtonRunner.IsNvidiaCacheTruncated(g) ? "cache truncated" : null);
 
-                        state = staleReason != null ? CacheState.Outdated : CacheState.Cached;
+                        if (staleReason != null)
+                        {
+                            state = CacheState.Outdated;
+                            isStoppedPartial = false;
+                        }
+                        else if (rec.WasStopped)
+                        {
+                            state = CacheState.NeedsCompilation;
+                            isStoppedPartial = true;
+                        }
+                        else
+                        {
+                            state = CacheState.Cached;
+                            isStoppedPartial = false;
+                        }
 
                         // Adopt missing stamp fields for caches compiled before stamp tracking was added (only when not already stale)
                         if (staleReason == null && (rec.DriverVersion == null || rec.ProtonStamp == null || rec.GameBuildStamp == null))
@@ -273,7 +306,8 @@ public class GameManager
                                 {
                                     DriverVersion = rec.DriverVersion ?? currentDriverVersion,
                                     ProtonStamp = rec.ProtonStamp ?? currentProton,
-                                    GameBuildStamp = rec.GameBuildStamp ?? currentBuild
+                                    GameBuildStamp = rec.GameBuildStamp ?? currentBuild,
+                                    GameName = rec.GameName ?? g.Name
                                 };
                                 statesModified = true;
                             }
@@ -281,11 +315,12 @@ public class GameManager
                     }
                     else
                     {
+                        compiledDriverDisplay = RecorderManager.TryReadWarmedDriverVersion(g.Id);
                         staleReason = RecorderManager.GetWarmedStampMismatchReason(g.Id, currentDriverVersion, currentProton)
                                    ?? ProtonRunner.GetRuntimeCacheStampMismatchReason(g)
                                    ?? (driverBackend.Vendor == GpuVendor.Nvidia && ProtonRunner.IsNvidiaCacheTruncated(g) ? "cache truncated" : null);
                         state = staleReason != null ? CacheState.Outdated : CacheState.Cached;
-                        compiledCount = g.TotalShadersEstimated;
+                        compiledCount = knownPlannedCount > 0 ? knownPlannedCount : g.TotalShadersEstimated;
                         compiledAt = DateTime.UtcNow;
                         if (staleReason == null)
                         {
@@ -297,7 +332,8 @@ public class GameManager
                                     compiledAt.Value,
                                     currentDriverVersion,
                                     currentProton,
-                                    currentBuild);
+                                    currentBuild,
+                                    GameName: g.Name);
                                 statesModified = true;
                             }
                         }
@@ -342,12 +378,14 @@ public class GameManager
                 string? readinessNote = null;
                 string? compileNote = null;
 
-                if (state is CacheState.Cached or CacheState.Outdated)
+                if (state is CacheState.Cached or CacheState.Outdated || isStoppedPartial)
                 {
                     compileNote = RecorderManager.LoadCompileNote(g.Id)
-                                  ?? Shaderless.Core.Pipelines.ShaderCompilerCoordinator.InferRetroactiveCompileNote(
-                                      g with { RecordedPsos = recorded, NewRecordedPsos = newRecorded },
-                                      driverBackend.Vendor);
+                                  ?? (isStoppedPartial
+                                      ? null
+                                      : Shaderless.Core.Pipelines.ShaderCompilerCoordinator.InferRetroactiveCompileNote(
+                                          g with { RecordedPsos = recorded, NewRecordedPsos = newRecorded },
+                                          driverBackend.Vendor));
                 }
                 else if (state == CacheState.NeedsCompilation)
                 {
@@ -362,6 +400,7 @@ public class GameManager
                 updated[index] = g with
                 {
                     State = state,
+                    TotalShadersEstimated = knownPlannedCount > 0 ? knownPlannedCount : g.TotalShadersEstimated,
                     CompiledShadersCount = compiledCount,
                     LastCompiledAt = compiledAt,
                     CacheSizeBytes = cacheBytes,
@@ -373,7 +412,10 @@ public class GameManager
                     CompileNote = compileNote,
                     NeedsRecordingFirst = needsRecordingFirst,
                     ReadinessNote = readinessNote,
-                    IsRunning = isRunning
+                    IsRunning = isRunning,
+                    CompiledDriverVersion = string.IsNullOrEmpty(compiledDriverDisplay) ? null : compiledDriverDisplay,
+                    PlannedShadersCount = knownPlannedCount,
+                    IsStoppedPartial = isStoppedPartial
                 };
             });
 
@@ -449,7 +491,9 @@ public class GameManager
         string? protonStamp = null,
         string? gameBuildStamp = null,
         int? plannerVersion = null,
-        bool recordedOnly = false)
+        bool recordedOnly = false,
+        int? plannedTotalCount = null,
+        string? gameName = null)
     {
         // Saved for audit history and stale detection
         var states = LoadStates();
@@ -461,8 +505,69 @@ public class GameManager
             protonStamp,
             gameBuildStamp,
             plannerVersion,
-            recordedOnly);
+            recordedOnly,
+            PlannedTotalCount: plannedTotalCount ?? (compiledCount > 0 ? compiledCount : null),
+            WasStopped: false,
+            GameName: gameName);
         SaveStates(states);
+    }
+
+    public void SaveGameStoppedPartial(
+        string gameId,
+        int compiledCount,
+        int plannedTotalCount,
+        string? driverVersion = null,
+        string? protonStamp = null,
+        string? gameBuildStamp = null,
+        int? plannerVersion = null,
+        bool recordedOnly = false,
+        string? gameName = null)
+    {
+        var states = LoadStates();
+        states[gameId] = new GameStateRecord(
+            CacheState.NeedsCompilation,
+            compiledCount,
+            DateTime.UtcNow,
+            driverVersion,
+            protonStamp,
+            gameBuildStamp,
+            plannerVersion,
+            recordedOnly,
+            PlannedTotalCount: plannedTotalCount > 0 ? plannedTotalCount : null,
+            WasStopped: true,
+            GameName: gameName);
+        SaveStates(states);
+    }
+
+    public void RemoveGameState(string gameId)
+    {
+        if (string.IsNullOrEmpty(gameId)) return;
+        var states = LoadStates();
+        if (states.Remove(gameId))
+            SaveStates(states);
+    }
+
+    public void RemoveGameStates(IEnumerable<string> gameIds)
+    {
+        var states = LoadStates();
+        bool modified = false;
+        foreach (var id in gameIds)
+        {
+            if (!string.IsNullOrEmpty(id) && states.Remove(id))
+                modified = true;
+        }
+        if (modified)
+            SaveStates(states);
+    }
+
+    public void ClearAllGameStates()
+    {
+        var states = LoadStates();
+        if (states.Count > 0)
+        {
+            states.Clear();
+            SaveStates(states);
+        }
     }
 
     public bool IsSavedAsRecordedOnly(string gameId)
@@ -473,7 +578,7 @@ public class GameManager
     }
 
     /// <summary>
-    /// Returns true when <paramref name="gameId"/> already has a full (non-RecordedOnly) compiled baseline whose
+    /// Returns true when <paramref name="gameId"/> already has a full (non-RecordedOnly, non-Stopped) compiled baseline whose
     /// GPU driver, Proton runtime, game build/archive timestamps, and planner version all match the current install,
     /// allowing incremental re-compiles to skip re-indexing static game archives and compile only new recorded PSOs.
     /// </summary>
@@ -489,7 +594,7 @@ public class GameManager
         if (!states.TryGetValue(gameId, out var rec))
             return false;
 
-        if (rec.RecordedOnly)
+        if (rec.RecordedOnly || rec.WasStopped)
             return false;
 
         if (rec.PlannerVersion.HasValue && rec.PlannerVersion.Value != currentPlannerVersion)
@@ -506,6 +611,8 @@ public class GameManager
 
         return staleReason == null;
     }
+
+    internal Dictionary<string, GameStateRecord> LoadStatesSnapshot() => LoadStates();
 
     private Dictionary<string, GameStateRecord> LoadStates()
     {
@@ -539,5 +646,8 @@ public class GameManager
         string? ProtonStamp = null,
         string? GameBuildStamp = null,
         int? PlannerVersion = null,
-        bool RecordedOnly = false);
+        bool RecordedOnly = false,
+        int? PlannedTotalCount = null,
+        bool WasStopped = false,
+        string? GameName = null);
 }

@@ -14,6 +14,7 @@ public static class GameEngineDetector
         "vcredist",
         "vc_redist",
         "EasyAntiCheat",
+        "start_protected_game",
         "BEService",
         "BattlEye",
         "EpicWebHelper",
@@ -256,13 +257,8 @@ public static class GameEngineDetector
                 return (GameEngine.RedEngine, 8500);
             }
 
-            // 2. FromSoftware (Elden Ring, Nightreign, Dark Souls III, Dark Souls Remastered)
-            if (File.Exists(Path.Combine(installPath, "Game", "eldenring.exe")) ||
-                File.Exists(Path.Combine(installPath, "eldenring.exe")) ||
-                File.Exists(Path.Combine(installPath, "Game", "nightreign.exe")) ||
-                File.Exists(Path.Combine(installPath, "nightreign.exe")) ||
-                File.Exists(Path.Combine(installPath, "Game", "DarkSoulsIII.exe")) ||
-                File.Exists(Path.Combine(installPath, "DarkSoulsRemastered.exe")))
+            // 2. FromSoftware (Elden Ring, Nightreign, Dark Souls III, Dark Souls Remastered) — case-insensitive on Linux
+            if (TryFindFromSoftwareExecutable(installPath) != null)
             {
                 return (GameEngine.FromSoftware, 9500);
             }
@@ -362,8 +358,11 @@ public static class GameEngineDetector
                 return (GameEngine.UnrealEngine4, 8000);
             }
 
-            // 9. Generic DirectX 12
-            if (Directory.EnumerateFiles(installPath, "*d3d12*.dll", boundedRecurse).Any())
+            // 9. Generic DirectX 12 (including IO Interactive Glacier .rpkg, Streamline, and FidelityFX DX12)
+            if (Directory.EnumerateFiles(installPath, "*.rpkg", boundedRecurse).Any() ||
+                Directory.EnumerateFiles(installPath, "*d3d12*.dll", boundedRecurse).Any() ||
+                Directory.EnumerateFiles(installPath, "*_dx12.dll", boundedRecurse).Any() ||
+                Directory.EnumerateFiles(installPath, "sl.interposer.dll", boundedRecurse).Any())
             {
                 return (GameEngine.DirectX12, 6000);
             }
@@ -390,6 +389,12 @@ public static class GameEngineDetector
                     return unrealShipping;
             }
             catch { }
+
+            // 1a. Known FromSoftware main executables (case-insensitive across install root and Game/ subfolder)
+            if (TryFindFromSoftwareExecutable(installPath) is { } fromSoftExe)
+            {
+                return fromSoftExe;
+            }
 
             // Deprioritize Launcher / Wargaming Game Center stubs when real game executables are also present
             static bool IsLauncherStub(string path)
@@ -491,10 +496,52 @@ public static class GameEngineDetector
         }
     }
 
+    /// <summary>
+    /// Locates a known FromSoftware main executable (<c>eldenring.exe</c>, <c>nightreign.exe</c>, <c>DarkSoulsIII.exe</c>,
+    /// <c>DarkSoulsRemastered.exe</c>) case-insensitively in <paramref name="installPath"/> or a direct case-insensitive
+    /// <c>Game</c> child folder (returning the exact on-disk path).
+    /// </summary>
+    public static string? TryFindFromSoftwareExecutable(string? installPath)
+    {
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+            return null;
+
+        try
+        {
+            var searchDirs = new List<string>();
+            foreach (var subDir in Directory.EnumerateDirectories(installPath))
+            {
+                if (Path.GetFileName(subDir).Equals("Game", StringComparison.OrdinalIgnoreCase))
+                    searchDirs.Add(subDir);
+            }
+            searchDirs.Add(installPath);
+
+            foreach (var dir in searchDirs)
+            {
+                foreach (var title in Shaderless.Engine.FromSoft.FromSoftReader.Titles)
+                {
+                    string? found = FindExactFileIgnoreCase(dir, title.Exe);
+                    if (!string.IsNullOrEmpty(found) && File.Exists(found))
+                        return found;
+                }
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
     /// <summary>Resolves the actual game process executable (upgrading small bootstrapper stubs or misconfigured helper exes
     /// to either the Unreal Shipping exe or a substantially larger main executable in <paramref name="installPath"/>).</summary>
     public static string? ResolveRealGameExecutable(string installPath, string? configuredExe)
     {
+        if (!string.IsNullOrEmpty(installPath) &&
+            TryFindFromSoftwareExecutable(installPath) is { } fromSoftExe &&
+            File.Exists(fromSoftExe))
+        {
+            return fromSoftExe;
+        }
+
         string? exe = configuredExe;
         if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
             return FindExecutable(installPath) ?? configuredExe;

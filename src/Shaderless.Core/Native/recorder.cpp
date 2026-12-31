@@ -455,13 +455,51 @@ template <class T> static void patch(void** vt, int slot, void* hook, T& orig) {
     VirtualProtect(&vt[slot], sizeof(void*), old, &old);
 }
 
+struct RsSerializeCapture {
+    bool active = false;
+    std::string blob;
+};
+static thread_local RsSerializeCapture t_rs_cap;
+
+static void capture_serialized_rs_blob(ID3DBlob** ppBlob) {
+    if (!t_rs_cap.active || !ppBlob || !*ppBlob) return;
+    const void* ptr = (*ppBlob)->GetBufferPointer();
+    SIZE_T sz = (*ppBlob)->GetBufferSize();
+    if (ptr && sz >= 32 && !memcmp(ptr, "DXBC", 4)) {
+        t_rs_cap.blob.assign((const char*)ptr, sz);
+    }
+}
+
 static HRESULT STDMETHODCALLTYPE hk_rs(ID3D12Device* dev, UINT mask, const void* blob, SIZE_T n, REFIID riid, void** pp) {
+    bool prev_active = t_rs_cap.active;
+    std::string prev_blob = std::move(t_rs_cap.blob);
+    t_rs_cap.active = true;
+    t_rs_cap.blob.clear();
+    struct CapGuard {
+        bool prev_a;
+        std::string prev_b;
+        ~CapGuard() {
+            t_rs_cap.active = prev_a;
+            t_rs_cap.blob = std::move(prev_b);
+        }
+    } cap_guard{prev_active, std::move(prev_blob)};
+
     HRESULT hr = o_rs(dev, mask, blob, n, riid, pp);
     if (SUCCEEDED(hr) && pp && *pp) {
-        Hash h = sha1(blob, n);
-        std::lock_guard l(g_mx);
-        g_rs_of[*pp] = h;
-        if (g_db && !(g_db_capped && g_db_bytes >= g_db_cap) && !g_blobs_on_disk.count(h) && !imported(h)) g_rs_bytes.try_emplace(h, (const char*)blob, n);
+        const void* rec_blob = blob;
+        SIZE_T rec_n = n;
+        if (!t_rs_cap.blob.empty() &&
+            (t_rs_cap.blob.size() != n || !blob || memcmp(t_rs_cap.blob.data(), blob, n) != 0)) {
+            rec_blob = t_rs_cap.blob.data();
+            rec_n = t_rs_cap.blob.size();
+        }
+        if (rec_blob && rec_n > 0) {
+            Hash h = sha1(rec_blob, rec_n);
+            std::lock_guard l(g_mx);
+            g_rs_of[*pp] = h;
+            if (g_db && !(g_db_capped && g_db_bytes >= g_db_cap) && !g_blobs_on_disk.count(h) && !imported(h))
+                g_rs_bytes.try_emplace(h, (const char*)rec_blob, rec_n);
+        }
     }
     return hr;
 }
@@ -613,7 +651,7 @@ static bool admitted() {
     X(D3D12CreateRootSignatureDeserializer) X(D3D12CreateVersionedRootSignatureDeserializer)                    \
     X(D3D12DeviceRemovedExtendedData) X(D3D12EnableExperimentalFeatures) X(D3D12GetDebugInterface)              \
     X(D3D12PIXEventsReplaceBlock) X(D3D12PIXGetThreadInfo) X(D3D12PIXNotifyWakeFromFenceSignal)                 \
-    X(D3D12PIXReportCounter) X(D3D12SerializeRootSignature) X(D3D12SerializeVersionedRootSignature)            \
+    X(D3D12PIXReportCounter)                                                                                    \
     X(GetBehaviorValue) X(SetAppCompatStringPointer) X(Ordinal99)
 extern "C" {
 #define DECL(n) void* real_##n;
@@ -626,7 +664,38 @@ REAL_EXPORTS(STUB)
 #undef STUB
 
 using PFN_CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+using PFN_SerializeRs = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+using PFN_SerializeVersionedRs = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
 static PFN_CreateDevice real_CreateDevice;
+static PFN_SerializeRs real_SerializeRootSignature;
+static PFN_SerializeVersionedRs real_SerializeVersionedRootSignature;
+
+extern "C" HRESULT WINAPI Proxy_D3D12SerializeRootSignature(
+    const D3D12_ROOT_SIGNATURE_DESC* desc,
+    D3D_ROOT_SIGNATURE_VERSION ver,
+    ID3DBlob** ppBlob,
+    ID3DBlob** ppErrorBlob) {
+    if (!real_SerializeRootSignature) return E_FAIL;
+    static thread_local bool in_call = false;
+    if (in_call) return real_SerializeRootSignature(desc, ver, ppBlob, ppErrorBlob);
+    struct Guard { bool& f; ~Guard() { f = false; } } g{in_call = true};
+    HRESULT hr = real_SerializeRootSignature(desc, ver, ppBlob, ppErrorBlob);
+    if (SUCCEEDED(hr)) capture_serialized_rs_blob(ppBlob);
+    return hr;
+}
+
+extern "C" HRESULT WINAPI Proxy_D3D12SerializeVersionedRootSignature(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
+    ID3DBlob** ppBlob,
+    ID3DBlob** ppErrorBlob) {
+    if (!real_SerializeVersionedRootSignature) return E_FAIL;
+    static thread_local bool in_call = false;
+    if (in_call) return real_SerializeVersionedRootSignature(desc, ppBlob, ppErrorBlob);
+    struct Guard { bool& f; ~Guard() { f = false; } } g{in_call = true};
+    HRESULT hr = real_SerializeVersionedRootSignature(desc, ppBlob, ppErrorBlob);
+    if (SUCCEEDED(hr)) capture_serialized_rs_blob(ppBlob);
+    return hr;
+}
 
 static void pin_self() {
     HMODULE self;
@@ -698,10 +767,11 @@ static void write_abs_jmp(uint8_t* stub, void* target_fn) {
     stub[15] = 0xcc;
 }
 
-// Redirects system32\d3d12.dll's PE Export Address Table (AddressOfFunctions) for D3D12CreateDevice and
-// D3D12GetInterface to jump stubs placed in target's .text padding (or PE header slack). This ensures that
-// when NVIDIA Streamline (sl.interposer.dll / sl.common.dll / _nvngx.dll) loads system32\d3d12.dll directly
-// or walks its PE export directory in memory, device creation still routes through our recorder hooks.
+// Redirects system32\d3d12.dll's PE Export Address Table (AddressOfFunctions) for D3D12CreateDevice,
+// D3D12GetInterface, D3D12SerializeRootSignature, and D3D12SerializeVersionedRootSignature to jump stubs placed
+// in target's .text padding (or PE header slack). This ensures that when NVIDIA Streamline or ReShade/add-ons
+// load system32\d3d12.dll directly or walk its PE export directory in memory, device creation and root-signature
+// re-serialization still route through our recorder hooks.
 static void hook_system_d3d12_exports(HMODULE target) {
     if (!target) return;
     auto* base = (uint8_t*)target;
@@ -713,33 +783,41 @@ static void hook_system_d3d12_exports(HMODULE target) {
     auto exp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (!exp_dir.VirtualAddress || !exp_dir.Size) return;
 
-    DWORD stub_rva = 0;
-    auto* secs = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-        if ((secs[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) && secs[i].Misc.VirtualSize > 0) {
-            DWORD cand = (secs[i].VirtualAddress + secs[i].Misc.VirtualSize + 15u) & ~15u;
-            DWORD page_end = (secs[i].VirtualAddress + secs[i].Misc.VirtualSize + 0xfffu) & ~0xfffu;
-            if (cand + 32u <= page_end) {
-                stub_rva = cand;
-                break;
+    auto find_slack = [&](DWORD needed) -> DWORD {
+        auto* secs = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if ((secs[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) && secs[i].Misc.VirtualSize > 0) {
+                DWORD cand = (secs[i].VirtualAddress + secs[i].Misc.VirtualSize + 15u) & ~15u;
+                DWORD page_end = (secs[i].VirtualAddress + secs[i].Misc.VirtualSize + 0xfffu) & ~0xfffu;
+                if (cand + needed <= page_end) return cand;
             }
         }
-    }
-    if (!stub_rva) {
         DWORD hdr_end = (DWORD)dos->e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) +
                         nt->FileHeader.SizeOfOptionalHeader +
                         nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
         DWORD cand = (hdr_end + 15u) & ~15u;
-        if (cand + 32u <= 0x1000u) stub_rva = cand;
+        if (cand + needed <= 0x1000u) return cand;
+        return 0;
+    };
+
+    DWORD stub_bytes = 64u;
+    DWORD stub_rva = find_slack(stub_bytes);
+    if (!stub_rva) {
+        stub_bytes = 32u;
+        stub_rva = find_slack(stub_bytes);
     }
     if (!stub_rva) return;
 
     DWORD old_prot = 0, tmp_prot = 0;
-    if (!VirtualProtect(base + stub_rva, 32, PAGE_EXECUTE_READWRITE, &old_prot)) return;
+    if (!VirtualProtect(base + stub_rva, stub_bytes, PAGE_EXECUTE_READWRITE, &old_prot)) return;
     write_abs_jmp(base + stub_rva, (void*)&Proxy_D3D12CreateDevice);
     write_abs_jmp(base + stub_rva + 16, (void*)&Proxy_D3D12GetInterface);
-    FlushInstructionCache(GetCurrentProcess(), base + stub_rva, 32);
-    VirtualProtect(base + stub_rva, 32, PAGE_EXECUTE_READ, &tmp_prot);
+    if (stub_bytes >= 64u) {
+        write_abs_jmp(base + stub_rva + 32, (void*)&Proxy_D3D12SerializeRootSignature);
+        write_abs_jmp(base + stub_rva + 48, (void*)&Proxy_D3D12SerializeVersionedRootSignature);
+    }
+    FlushInstructionCache(GetCurrentProcess(), base + stub_rva, stub_bytes);
+    VirtualProtect(base + stub_rva, stub_bytes, PAGE_EXECUTE_READ, &tmp_prot);
 
     auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + exp_dir.VirtualAddress);
     auto* names = (DWORD*)(base + exp->AddressOfNames);
@@ -753,6 +831,8 @@ static void hook_system_d3d12_exports(HMODULE target) {
         DWORD new_rva = 0;
         if (!strcmp(name, "D3D12CreateDevice")) new_rva = stub_rva;
         else if (!strcmp(name, "D3D12GetInterface")) new_rva = stub_rva + 16;
+        else if (stub_bytes >= 64u && !strcmp(name, "D3D12SerializeRootSignature")) new_rva = stub_rva + 32;
+        else if (stub_bytes >= 64u && !strcmp(name, "D3D12SerializeVersionedRootSignature")) new_rva = stub_rva + 48;
         if (new_rva) {
             DWORD eat_prot = 0;
             if (VirtualProtect(&funcs[ord], sizeof(DWORD), PAGE_READWRITE, &eat_prot)) {
@@ -813,6 +893,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     real_Ordinal99 = (void*)GetProcAddress(g_real, MAKEINTRESOURCEA(99));
     real_D3D12GetInterface = res("D3D12GetInterface");
     real_CreateDevice = (PFN_CreateDevice)res("D3D12CreateDevice");
+    real_SerializeRootSignature = (PFN_SerializeRs)res("D3D12SerializeRootSignature");
+    real_SerializeVersionedRootSignature = (PFN_SerializeVersionedRs)res("D3D12SerializeVersionedRootSignature");
     hook_system_d3d12_exports(g_real);
     return TRUE;
 }

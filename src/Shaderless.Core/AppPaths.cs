@@ -22,6 +22,10 @@ public static class AppPaths
     static readonly Lazy<string> _dataDir = new(Resolve);
     public static string DataDir => !string.IsNullOrEmpty(TestDataDirOverride) ? TestDataDirOverride : _dataDir.Value;
 
+    /// <summary>The real host data folder (~/.local/share/shaderless), unaffected by per-test <see cref="TestDataDirOverride"/>.
+    /// Used for immutable, SHA-256-pinned native codec binaries so game-state tests do not re-download codecs into temp dirs.</summary>
+    public static string PersistentDataDir => _dataDir.Value;
+
     static string Resolve()
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

@@ -1,0 +1,308 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Shaderless.App.App"
+             RequestedThemeVariant="Dark">
+
+  <Application.Resources>
+    <FontFamily x:Key="SansFont">Adwaita Sans, Fira Sans, avares://Avalonia.Fonts.Inter/Assets#Inter, Noto Sans, sans-serif</FontFamily>
+    <FontFamily x:Key="MonoFont">Adwaita Mono, JetBrains Mono, DejaVu Sans Mono, monospace</FontFamily>
+
+    <!-- Crisp 16x16 Geometric Vector Icons -->
+    <StreamGeometry x:Key="IconBolt">M9.5,1.5 L3.5,9 L8,9 L6.5,14.5 L12.5,7 L8,7 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconPlay">M4.5,3 L13,8 L4.5,13 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconStop">M3.5,3.5 L12.5,3.5 L12.5,12.5 L3.5,12.5 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconSearch">M7,2.5 A4.5,4.5 0 1 0 7,11.5 A4.5,4.5 0 1 0 7,2.5 Z M10.4,10.4 L13.8,13.8</StreamGeometry>
+    <StreamGeometry x:Key="IconClose">M4,4 L12,12 M12,4 L4,12</StreamGeometry>
+    <StreamGeometry x:Key="IconFolder">M2,3.5 L6.2,3.5 L7.6,5.2 L14,5.2 L14,12.8 L2,12.8 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconTrash">M3,4.5 L13,4.5 M6,4.5 L6,2.8 L10,2.8 L10,4.5 M4.6,4.5 L5.2,13.5 L10.8,13.5 L11.4,4.5</StreamGeometry>
+    <StreamGeometry x:Key="IconPulse">M1.5,8 L4.4,8 L6.4,3.2 L9.6,12.8 L11.6,8 L14.5,8</StreamGeometry>
+    <StreamGeometry x:Key="IconSliders">M2,4.5 L14,4.5 M2,8 L14,8 M2,11.5 L14,11.5 M5.5,2.8 L5.5,6.2 M10.5,6.3 L10.5,9.7 M6.5,9.8 L6.5,13.2</StreamGeometry>
+    <StreamGeometry x:Key="IconGuide">M3,2.2 L13,2.2 L13,13.8 L3,13.8 Z M5.5,5.5 L10.5,5.5 M5.5,8 L10.5,8 M5.5,10.5 L8.5,10.5</StreamGeometry>
+    <StreamGeometry x:Key="IconHeart">M8,13.4 L2.8,8.2 A3.2,3.2 0 0 1 7.4,3.7 L8,4.3 L8.6,3.7 A3.2,3.2 0 0 1 13.2,8.2 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconRefresh">M13.2,7.2 A5.2,5.2 0 1 1 11.7,3.9 M13.4,2 L13.4,4.8 L10.6,4.8</StreamGeometry>
+    <StreamGeometry x:Key="IconTarget">M8,2 A6,6 0 1 0 8,14 A6,6 0 1 0 8,2 Z M8,5.3 A2.7,2.7 0 1 0 8,10.7 A2.7,2.7 0 1 0 8,5.3 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconExternal">M9.5,2.5 L13.5,2.5 L13.5,6.5 M13.5,2.5 L7.2,8.8 M6.5,3.5 L3,3.5 L3,13 L12.5,13 L12.5,9.5</StreamGeometry>
+  </Application.Resources>
+
+  <Application.Styles>
+    <FluentTheme />
+
+    <!-- Global Typography Reset -->
+    <Style Selector="Window">
+      <Setter Property="Background" Value="#0B0C0E" />
+      <Setter Property="Foreground" Value="#ECEFF4" />
+      <Setter Property="FontFamily" Value="{StaticResource SansFont}" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+
+    <!-- Precision Architectural Buttons -->
+    <Style Selector="Button.wb-btn">
+      <Setter Property="Background" Value="#171A20" />
+      <Setter Property="Foreground" Value="#D8DEE9" />
+      <Setter Property="BorderBrush" Value="#272C35" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="9,5" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-btn:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#20252E" />
+      <Setter Property="BorderBrush" Value="#363D49" />
+      <Setter Property="Foreground" Value="#F3F5F8" />
+    </Style>
+    <Style Selector="Button.wb-btn:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#14171D" />
+      <Setter Property="BorderBrush" Value="#2A303A" />
+    </Style>
+    <Style Selector="Button.wb-btn:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#131519" />
+      <Setter Property="BorderBrush" Value="#1F232B" />
+      <Setter Property="Foreground" Value="#5C6472" />
+    </Style>
+
+    <!-- High-Contrast Solid Tungsten / Amber / Emerald Primary Trigger -->
+    <Style Selector="Button.wb-primary">
+      <Setter Property="Background" Value="#E6E9EF" />
+      <Setter Property="Foreground" Value="#0C0E11" />
+      <Setter Property="BorderBrush" Value="#E6E9EF" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="11,5" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Bold" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-primary:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#FFFFFF" />
+      <Setter Property="BorderBrush" Value="#FFFFFF" />
+      <Setter Property="Foreground" Value="#08090B" />
+    </Style>
+    <Style Selector="Button.wb-primary:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#CFD5DF" />
+      <Setter Property="Foreground" Value="#0C0E11" />
+    </Style>
+    <Style Selector="Button.wb-primary Path">
+      <Setter Property="Fill" Value="#0C0E11" />
+    </Style>
+    <Style Selector="Button.wb-primary:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#181C23" />
+      <Setter Property="BorderBrush" Value="#282E3A" />
+      <Setter Property="Foreground" Value="#7A8394" />
+    </Style>
+    <Style Selector="Button.wb-primary:disabled Path">
+      <Setter Property="Fill" Value="#7A8394" />
+    </Style>
+
+    <!-- Amber Action Trigger for Global Driver Update Strip -->
+    <Style Selector="Button.wb-amber">
+      <Setter Property="Background" Value="#E0A538" />
+      <Setter Property="Foreground" Value="#0C0E11" />
+      <Setter Property="BorderBrush" Value="#E0A538" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="10,4" />
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="FontWeight" Value="Bold" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-amber Path">
+      <Setter Property="Fill" Value="#0C0E11" />
+    </Style>
+    <Style Selector="Button.wb-amber:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#EEB548" />
+      <Setter Property="BorderBrush" Value="#EEB548" />
+      <Setter Property="Foreground" Value="#08090B" />
+    </Style>
+    <Style Selector="Button.wb-amber:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#C9902A" />
+      <Setter Property="BorderBrush" Value="#C9902A" />
+      <Setter Property="Foreground" Value="#0C0E11" />
+    </Style>
+    <Style Selector="Button.wb-amber:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#181C23" />
+      <Setter Property="BorderBrush" Value="#282E3A" />
+      <Setter Property="Foreground" Value="#7A8394" />
+    </Style>
+    <Style Selector="Button.wb-amber:disabled Path">
+      <Setter Property="Fill" Value="#7A8394" />
+    </Style>
+
+    <!-- Quiet Borderless Modal Close Button -->
+    <Style Selector="Button.wb-close">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Width" Value="26" />
+      <Setter Property="Height" Value="26" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-close:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#222730" />
+    </Style>
+
+    <!-- Custom Industrial Hardware Rocker Switch (Replaces Windows-11 round ToggleSwitch) -->
+    <Style Selector="Button.wb-switch">
+      <Setter Property="Background" Value="#111317" />
+      <Setter Property="BorderBrush" Value="#2A303B" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="3" />
+      <Setter Property="Width" Value="64" />
+      <Setter Property="Height" Value="26" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-switch:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#15181E" />
+      <Setter Property="BorderBrush" Value="#3A4250" />
+    </Style>
+    <Style Selector="Button.wb-switch.on">
+      <Setter Property="Background" Value="#11221A" />
+      <Setter Property="BorderBrush" Value="#2A5B43" />
+    </Style>
+    <Style Selector="Button.wb-switch.on:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#152A20" />
+      <Setter Property="BorderBrush" Value="#387758" />
+    </Style>
+
+    <!-- Segmented Value Control Cell (Settings Cache Cap) -->
+    <Style Selector="Button.wb-seg">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="#88909E" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="11,4" />
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-seg:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#181C23" />
+      <Setter Property="Foreground" Value="#DCE1EA" />
+    </Style>
+    <Style Selector="Button.wb-seg.active">
+      <Setter Property="Background" Value="#222731" />
+      <Setter Property="BorderBrush" Value="#3E4656" />
+      <Setter Property="Foreground" Value="#F3F5F8" />
+    </Style>
+    <Style Selector="Button.wb-seg.active:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#262C37" />
+      <Setter Property="BorderBrush" Value="#4A5366" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+    </Style>
+
+    <!-- Destructive / Danger Outline Button -->
+    <Style Selector="Button.wb-danger">
+      <Setter Property="Background" Value="#191315" />
+      <Setter Property="Foreground" Value="#D66262" />
+      <Setter Property="BorderBrush" Value="#3C2024" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Padding" Value="10,5" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-danger:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#281619" />
+      <Setter Property="BorderBrush" Value="#5C2B31" />
+      <Setter Property="Foreground" Value="#F07575" />
+    </Style>
+    <Style Selector="Button.wb-danger:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#131519" />
+      <Setter Property="BorderBrush" Value="#1E2128" />
+      <Setter Property="Foreground" Value="#484E5A" />
+    </Style>
+
+    <!-- Segmented Filter Tab Button -->
+    <Style Selector="Button.wb-tab">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="#88909E" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Padding" Value="9,0" />
+      <Setter Property="Height" Value="36" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-tab:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#16191F" />
+      <Setter Property="Foreground" Value="#DCE1EA" />
+    </Style>
+    <Style Selector="Button.wb-tab.active">
+      <Setter Property="Foreground" Value="#ECEFF4" />
+      <Setter Property="BorderBrush" Value="#ECEFF4" />
+      <Setter Property="Background" Value="#15181E" />
+    </Style>
+    <Style Selector="Button.wb-tab.active:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#181C23" />
+      <Setter Property="BorderBrush" Value="#ECEFF4" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+    </Style>
+    <Style Selector="Button.wb-tab.active-amber">
+      <Setter Property="Foreground" Value="#E0A538" />
+      <Setter Property="BorderBrush" Value="#E0A538" />
+      <Setter Property="Background" Value="#1C1810" />
+    </Style>
+    <Style Selector="Button.wb-tab.active-amber:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#231D12" />
+      <Setter Property="BorderBrush" Value="#E0A538" />
+      <Setter Property="Foreground" Value="#ECBA56" />
+    </Style>
+
+    <!-- Library Row Button (Zero ListBox chrome) -->
+    <Style Selector="Button.wb-row">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Stretch" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.wb-row:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#161920" />
+    </Style>
+    <Style Selector="Button.wb-row:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#1B1F27" />
+    </Style>
+
+    <!-- Flat Search TextBox -->
+    <Style Selector="TextBox.wb-input">
+      <Setter Property="Background" Value="#0D0F12" />
+      <Setter Property="Foreground" Value="#ECEFF4" />
+      <Setter Property="BorderBrush" Value="#252932" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="MinHeight" Value="26" />
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBox.wb-input:focus /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="#0B0D10" />
+      <Setter Property="BorderBrush" Value="#5C6577" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="TextBox.wb-input:pointerover /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="#0E1014" />
+      <Setter Property="BorderBrush" Value="#343A46" />
+    </Style>
+  </Application.Styles>
+</Application>

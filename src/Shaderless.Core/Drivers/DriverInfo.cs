@@ -13,7 +13,8 @@ public enum DriverCacheStatus
     Healthy,
     NeedsEnlargement,
     InvalidatedByUpdate,
-    DirectoryMissing
+    DirectoryMissing,
+    RebootRequired
 }
 
 public record DriverInfo(
@@ -28,5 +29,14 @@ public record DriverInfo(
     int SteamShaderCacheFilesCount,
     long TotalCacheSizeBytes,
     DriverCacheStatus Status,
-    string? StatusMessage
-);
+    string? StatusMessage,
+    string? DriverFingerprint = null,
+    bool RebootRequired = false,
+    string? RebootReason = null,
+    string? KernelDriverVersion = null,
+    string? UserspaceDriverVersion = null
+)
+{
+    public string EffectiveDriverStamp =>
+        !string.IsNullOrWhiteSpace(DriverFingerprint) ? DriverFingerprint : DriverVersion;
+}

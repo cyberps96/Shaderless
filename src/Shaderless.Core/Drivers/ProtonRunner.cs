@@ -5,7 +5,25 @@ using System.Text.RegularExpressions;
 
 namespace Shaderless.Core.Drivers;
 
-public record WarmerEvent(string Event, int? Threads = null, int? Done = null, int? Total = null, int? Failed = null, string? Message = null);
+public record WarmerEvent(
+    string Event,
+    int? Threads = null,
+    int? Done = null,
+    int? Total = null,
+    int? Failed = null,
+    string? Message = null,
+    int? BatchIndex = null,
+    int? BatchCount = null);
+
+public sealed record WarmerRunResult(
+    bool Success,
+    bool WasCancelled,
+    bool StoppedBecauseGameRunning,
+    int Processed,
+    int Succeeded,
+    int Failed,
+    int CompletedBatches,
+    int TotalBatches);
 
 public class ProtonRunner
 {
@@ -71,26 +89,371 @@ public class ProtonRunner
         return result;
     }
 
-    public static IReadOnlyList<string> GetAllSteamShaderCacheRoots()
+    public static IReadOnlyList<string> GetAllSteamShaderCacheRoots(string? homeDir = null, string? xdgDataHome = null)
     {
         var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var root in GetAllSteamRoots())
+        foreach (var root in GetAllSteamRoots(homeDir, xdgDataHome))
         {
-            string sc = Path.Combine(root, "steamapps", "shadercache");
-            if (!Directory.Exists(sc)) continue;
-            string canonical = Shaderless.Core.AppPaths.GetCanonicalPath(sc);
-            if (seen.Add(canonical))
-                result.Add(sc);
+            foreach (var lib in GetSteamLibraryFolders(root))
+            {
+                string sc = Path.Combine(lib, "steamapps", "shadercache");
+                if (!Directory.Exists(sc)) continue;
+                string canonical = Shaderless.Core.AppPaths.GetCanonicalPath(sc);
+                if (seen.Add(canonical))
+                    result.Add(sc);
+            }
         }
         return result;
     }
 
-    public static string GetSteamShaderCachePath(string gameId, string? installPath = null, string? prefixPath = null)
+    internal static string? TryExtractSteamLibraryFromPath(string? path)
     {
-        string steamRoot = ResolveSteamRoot(gameId, installPath, prefixPath);
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            string normalized = path.Replace('\\', '/').TrimEnd('/');
+            string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            bool rooted = normalized.StartsWith('/');
+            for (int i = 0; i < segments.Length - 1; i++)
+            {
+                if (!segments[i].Equals("steamapps", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string child = segments[i + 1];
+                if (!child.Equals("common", StringComparison.OrdinalIgnoreCase) &&
+                    !child.Equals("compatdata", StringComparison.OrdinalIgnoreCase) &&
+                    !child.Equals("shadercache", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (i == 0)
+                    continue;
+
+                string libDir = (rooted ? "/" : string.Empty) + string.Join('/', segments.Take(i));
+                if (!string.IsNullOrEmpty(libDir) && Directory.Exists(libDir))
+                    return libDir;
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    private static string? TryFindSteamLibraryForAppInVdf(string steamRoot, string rawId)
+    {
+        if (string.IsNullOrWhiteSpace(steamRoot) || string.IsNullOrWhiteSpace(rawId))
+            return null;
+
+        foreach (var vdfPath in new[]
+        {
+            Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf"),
+            Path.Combine(steamRoot, "config", "libraryfolders.vdf")
+        })
+        {
+            if (!File.Exists(vdfPath)) continue;
+            try
+            {
+                string content = File.ReadAllText(vdfPath);
+                int pos = 0;
+                while (pos < content.Length)
+                {
+                    var pathMatch = Regex.Match(content[pos..], @"""path""\s+""([^""]+)""");
+                    if (!pathMatch.Success) break;
+
+                    string libPath = pathMatch.Groups[1].Value.Replace(@"\\", "/");
+                    int afterPath = pos + pathMatch.Index + pathMatch.Length;
+                    int nextPathIdx = content.IndexOf("\"path\"", afterPath, StringComparison.OrdinalIgnoreCase);
+                    string blockSlice = nextPathIdx > afterPath ? content[afterPath..nextPathIdx] : content[afterPath..];
+
+                    var appsMatch = Regex.Match(blockSlice, @"""apps""\s*\{([^}]*)\}", RegexOptions.Singleline);
+                    if (appsMatch.Success &&
+                        Regex.IsMatch(appsMatch.Groups[1].Value, $@"""{Regex.Escape(rawId)}""\s+""[^""]*"""))
+                    {
+                        if (Directory.Exists(libPath))
+                            return libPath;
+                    }
+
+                    pos = afterPath;
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves the specific Steam library folder containing a game's <c>steamapps/shadercache/&lt;appid&gt;</c>
+    /// and <c>steamapps/compatdata/&lt;appid&gt;</c> (handling secondary drives / custom Steam libraries),
+    /// while leaving <see cref="ResolveSteamRoot"/> dedicated to the Steam client installation root
+    /// (<c>STEAM_COMPAT_CLIENT_INSTALL_PATH</c>, <c>config/config.vdf</c>, and <c>userdata/</c>).
+    /// </summary>
+    public static string ResolveSteamLibraryRoot(
+        string? gameId = null,
+        string? installPath = null,
+        string? prefixPath = null,
+        string? homeDir = null,
+        string? xdgDataHome = null,
+        string? steamRootOverride = null)
+    {
+        // 1. Derive directly from game's installPath (<lib>/steamapps/common/...)
+        string? fromInstall = TryExtractSteamLibraryFromPath(installPath);
+        if (!string.IsNullOrEmpty(fromInstall))
+            return fromInstall;
+
+        // 2. Derive directly from game's prefixPath (<lib>/steamapps/compatdata/...)
+        string? fromPrefix = TryExtractSteamLibraryFromPath(prefixPath);
+        if (!string.IsNullOrEmpty(fromPrefix))
+            return fromPrefix;
+
+        // 3. Collect candidate Steam client roots
+        var candidateRoots = new List<string>();
+        var seenRootCanon = new HashSet<string>(StringComparer.Ordinal);
+        void AddCandidateRoot(string? sr)
+        {
+            if (string.IsNullOrWhiteSpace(sr) || !Directory.Exists(sr)) return;
+            string canon = Shaderless.Core.AppPaths.GetCanonicalPath(sr);
+            if (seenRootCanon.Add(canon))
+                candidateRoots.Add(sr);
+        }
+
+        bool isFlatpak = IsFlatpakGame(gameId, installPath, prefixPath);
+        if (!string.IsNullOrWhiteSpace(steamRootOverride))
+        {
+            AddCandidateRoot(steamRootOverride);
+        }
+        else if (homeDir != null || xdgDataHome != null)
+        {
+            var roots = GetAllSteamRoots(homeDir, xdgDataHome);
+            var ordered = isFlatpak
+                ? roots.OrderByDescending(r => r.Contains("/.var/app/", StringComparison.Ordinal))
+                : roots.OrderBy(r => r.Contains("/.var/app/", StringComparison.Ordinal));
+            foreach (var r in ordered)
+                AddCandidateRoot(r);
+        }
+        else
+        {
+            AddCandidateRoot(ResolveSteamRoot(gameId, installPath, prefixPath));
+            foreach (var r in GetAllSteamRoots())
+                AddCandidateRoot(r);
+        }
+
+        // 4. Expand mounted Steam libraries via libraryfolders.vdf and locate appId
+        string rawId = GetRawGameId(gameId ?? string.Empty);
+        if (!string.IsNullOrEmpty(rawId) && candidateRoots.Count > 0)
+        {
+            var allLibraries = new List<string>();
+            var seenLibCanon = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var sr in candidateRoots)
+            {
+                foreach (var lib in GetSteamLibraryFolders(sr))
+                {
+                    string canon = Shaderless.Core.AppPaths.GetCanonicalPath(lib);
+                    if (seenLibCanon.Add(canon))
+                        allLibraries.Add(lib);
+                }
+            }
+
+            // 4a. appmanifest_<rawId>.acf definitively identifies the game's active library
+            foreach (var lib in allLibraries)
+            {
+                if (File.Exists(Path.Combine(lib, "steamapps", $"appmanifest_{rawId}.acf")))
+                    return lib;
+            }
+
+            // 4b. libraryfolders.vdf "apps" block mapping
+            foreach (var sr in candidateRoots)
+            {
+                string? fromVdf = TryFindSteamLibraryForAppInVdf(sr, rawId);
+                if (!string.IsNullOrEmpty(fromVdf))
+                    return fromVdf;
+            }
+
+            // 4c. Existing shadercache/<rawId> or compatdata/<rawId> in any mounted library
+            foreach (var lib in allLibraries)
+            {
+                if (Directory.Exists(Path.Combine(lib, "steamapps", "shadercache", rawId)) ||
+                    Directory.Exists(Path.Combine(lib, "steamapps", "compatdata", rawId)))
+                {
+                    return lib;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(steamRootOverride))
+            return steamRootOverride;
+
+        if (homeDir != null || xdgDataHome != null)
+            return candidateRoots.FirstOrDefault() ?? Path.Combine(homeDir ?? HomeDir, ".local", "share", "Steam");
+
+        return ResolveSteamRoot(gameId, installPath, prefixPath);
+    }
+
+    public static string GetSteamShaderCachePath(
+        string gameId,
+        string? installPath = null,
+        string? prefixPath = null,
+        string? homeDir = null,
+        string? xdgDataHome = null,
+        string? steamRootOverride = null)
+    {
+        string libraryRoot = ResolveSteamLibraryRoot(gameId, installPath, prefixPath, homeDir, xdgDataHome, steamRootOverride);
         string rawId = GetRawGameId(gameId);
-        return Path.Combine(steamRoot, "steamapps", "shadercache", rawId);
+        return Path.Combine(libraryRoot, "steamapps", "shadercache", rawId);
+    }
+
+    private static bool HasStrandedWrongLibrarySteamCache(
+        GameInfo game,
+        string correctCachePath,
+        string? homeDir = null,
+        string? xdgDataHome = null)
+    {
+        if (game.Source != GameSource.Steam || string.IsNullOrEmpty(game.RawId))
+            return false;
+
+        if (File.Exists(Path.Combine(correctCachePath, "shaderless_runtime.stamp")) ||
+            File.Exists(Path.Combine(correctCachePath, "scskiller_runtime.stamp")))
+        {
+            return false;
+        }
+
+        string correctCanon = Shaderless.Core.AppPaths.GetCanonicalPath(correctCachePath);
+        var roots = new List<string>();
+        if (homeDir == null && xdgDataHome == null)
+            roots.Add(ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath));
+        roots.AddRange(GetAllSteamRoots(homeDir, xdgDataHome));
+
+        var seenRoots = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var sr in roots)
+        {
+            if (string.IsNullOrWhiteSpace(sr) || !Directory.Exists(sr)) continue;
+            if (!seenRoots.Add(Shaderless.Core.AppPaths.GetCanonicalPath(sr))) continue;
+
+            string otherCacheDir = Path.Combine(sr, "steamapps", "shadercache", game.RawId);
+            if (!Directory.Exists(otherCacheDir)) continue;
+            if (string.Equals(Shaderless.Core.AppPaths.GetCanonicalPath(otherCacheDir), correctCanon, StringComparison.Ordinal))
+                continue;
+
+            if (File.Exists(Path.Combine(otherCacheDir, "shaderless_runtime.stamp")) ||
+                File.Exists(Path.Combine(otherCacheDir, "scskiller_runtime.stamp")))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Detects and cleans Shaderless artifacts stranded in a wrong primary Steam directory by pre-v0.4.0 builds
+    /// for a game installed in a secondary Steam library, clearing stale warmed keys while preserving <c>recording.db</c>
+    /// and any Steam-owned Fossilize / <c>steam_shader_cache</c> files.
+    /// </summary>
+    public static bool CleanupStrandedWrongLibrarySteamCache(
+        GameInfo game,
+        string? homeDir = null,
+        string? xdgDataHome = null)
+    {
+        if (game.Source != GameSource.Steam || string.IsNullOrEmpty(game.RawId))
+            return false;
+
+        try
+        {
+            string correctCacheDir = GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath, homeDir, xdgDataHome);
+            if (File.Exists(Path.Combine(correctCacheDir, "shaderless_runtime.stamp")) ||
+                File.Exists(Path.Combine(correctCacheDir, "scskiller_runtime.stamp")))
+            {
+                return false;
+            }
+
+            string correctCanon = Shaderless.Core.AppPaths.GetCanonicalPath(correctCacheDir);
+            var roots = new List<string>();
+            if (homeDir == null && xdgDataHome == null)
+                roots.Add(ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath));
+            roots.AddRange(GetAllSteamRoots(homeDir, xdgDataHome));
+
+            bool cleanedAny = false;
+            var seenRoots = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var sr in roots)
+            {
+                if (string.IsNullOrWhiteSpace(sr) || !Directory.Exists(sr)) continue;
+                if (!seenRoots.Add(Shaderless.Core.AppPaths.GetCanonicalPath(sr))) continue;
+
+                string otherCacheDir = Path.Combine(sr, "steamapps", "shadercache", game.RawId);
+                if (!Directory.Exists(otherCacheDir)) continue;
+                if (string.Equals(Shaderless.Core.AppPaths.GetCanonicalPath(otherCacheDir), correctCanon, StringComparison.Ordinal))
+                    continue;
+
+                string stamp = Path.Combine(otherCacheDir, "shaderless_runtime.stamp");
+                string legacyStamp = Path.Combine(otherCacheDir, "scskiller_runtime.stamp");
+                if (!File.Exists(stamp) && !File.Exists(legacyStamp))
+                    continue;
+
+                foreach (var metaFile in new[] { stamp, legacyStamp, Path.Combine(otherCacheDir, InstalledManifest) })
+                {
+                    try { if (File.Exists(metaFile)) File.Delete(metaFile); } catch { }
+                }
+
+                string otherGlCache = Path.Combine(otherCacheDir, "nvidiav1", "GLCache");
+                if (Directory.Exists(otherGlCache))
+                {
+                    foreach (var f in Directory.EnumerateFiles(otherGlCache, "*", SearchOption.AllDirectories).ToList())
+                    {
+                        string fn = Path.GetFileName(f);
+                        bool isShaderlessFile =
+                            fn.Equals("steamapp_merged_shader_cache.bin", StringComparison.Ordinal) ||
+                            fn.Equals("steamapp_merged_shader_cache.toc", StringComparison.Ordinal) ||
+                            ((fn.EndsWith(".bin", StringComparison.Ordinal) || fn.EndsWith(".toc", StringComparison.Ordinal)) &&
+                             TryParseShaderlessGamePart(fn, out _, out int partIdx) && partIdx > 0);
+                        if (isShaderlessFile)
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
+                    }
+                }
+
+                string otherVkd3d = Path.Combine(otherCacheDir, "VKD3D_shader_cache");
+                if (Directory.Exists(otherVkd3d))
+                {
+                    foreach (var f in Directory.EnumerateFiles(otherVkd3d, "vkd3d-proton.*.cache*").ToList())
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
+                }
+
+                PruneEmptyDirectoriesRecursive(otherCacheDir);
+                cleanedAny = true;
+            }
+
+            if (cleanedAny)
+            {
+                Shaderless.Core.Games.RecorderManager.ClearWarmedKeys(game.Id, game);
+                new Shaderless.Core.Games.GameManager().RemoveGameState(game.Id);
+            }
+
+            return cleanedAny;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void PruneEmptyDirectoriesRecursive(string rootDir)
+    {
+        if (!Directory.Exists(rootDir)) return;
+        try
+        {
+            foreach (var sub in Directory.GetDirectories(rootDir))
+                PruneEmptyDirectoriesRecursive(sub);
+            if (!Directory.EnumerateFileSystemEntries(rootDir).Any())
+                Directory.Delete(rootDir, false);
+        }
+        catch { }
     }
 
     public static string GetNonSteamShaderCachePath(string gameId, string? prefixPath)
@@ -1222,8 +1585,66 @@ public class ProtonRunner
         long maxNvidiaPartBytes = DefaultMaxNvidiaPartBytes,
         bool preserveExistingCache = false)
     {
+        var result = await RunWarmerDetailedAsync(
+            game,
+            workDir,
+            onEvent,
+            cancellationToken,
+            isIncrementalRun,
+            maxItemsPerBatch,
+            maxNvidiaPartBytes,
+            preserveExistingCache);
+        return result.Success;
+    }
+
+    public static async Task<WarmerRunResult> RunWarmerDetailedAsync(
+        GameInfo game,
+        string workDir,
+        Action<WarmerEvent> onEvent,
+        CancellationToken cancellationToken = default,
+        bool isIncrementalRun = false,
+        int maxItemsPerBatch = MaxPipelinesPerWarmerBatch,
+        long maxNvidiaPartBytes = DefaultMaxNvidiaPartBytes,
+        bool preserveExistingCache = false,
+        Action<Shaderless.Core.Games.RecorderManager.WarmerBatchSlice, int, int>? onBatchCompleted = null,
+        bool waitForGameExit = false,
+        Func<GameInfo, bool>? isGameRunning = null)
+    {
+        var checkRunning = isGameRunning ?? (g => IsGameRunning(g));
         string recDbPath = Path.Combine(workDir, "shaderless.db");
         string genDbPath = Path.Combine(workDir, "shaderless_gen.db");
+
+        async Task<bool> EnsureGameNotRunningBeforeBatchAsync(int doneSoFar, int totalCount, int failSoFar, int? batchIdx, int? batchCnt)
+        {
+            if (!checkRunning(game))
+                return true;
+
+            if (!waitForGameExit)
+                return false;
+
+            onEvent(new WarmerEvent(
+                "paused",
+                Done: doneSoFar,
+                Total: totalCount,
+                Failed: failSoFar,
+                Message: $"{game.Name} is running — pausing shader warmer until game exits...",
+                BatchIndex: batchIdx,
+                BatchCount: batchCnt));
+
+            while (checkRunning(game))
+            {
+                await Task.Delay(3000, cancellationToken);
+            }
+
+            // Brief post-exit settle so Wine finishes flushing caches before warmer resumes
+            await Task.Delay(5000, cancellationToken);
+            while (checkRunning(game))
+            {
+                await Task.Delay(3000, cancellationToken);
+            }
+
+            return true;
+        }
 
         if (maxItemsPerBatch > 0)
         {
@@ -1241,23 +1662,61 @@ public class ProtonRunner
                     bool hadRec = File.Exists(recDbPath);
                     bool hadGen = File.Exists(genDbPath);
 
+                    int grandTotal = slices.Sum(s => s.ExecutableItemCount);
+                    int cumulativeProcessed = 0;
+                    int cumulativeSucceeded = 0;
+                    int cumulativeFailed = 0;
+                    int completedBatches = 0;
+                    bool allOk = true;
+                    bool wasCancelled = false;
+                    bool stoppedBecauseGameRunning = false;
+
                     try
                     {
                         if (hadRec) File.Move(recDbPath, recBak, overwrite: true);
                         if (hadGen) File.Move(genDbPath, genBak, overwrite: true);
 
-                        int grandTotal = slices.Sum(s => s.ExecutableItemCount);
-                        int cumulativeProcessed = 0;
-                        int cumulativeSucceeded = 0;
-                        int cumulativeFailed = 0;
-                        bool allOk = true;
+                        var sessionPin = new WarmerSessionPin();
 
                         for (int b = 0; b < slices.Count; b++)
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                wasCancelled = true;
+                                allOk = false;
+                                break;
+                            }
+
+                            int batchNum = b + 1;
+                            int batchTotal = slices.Count;
+
+                            try
+                            {
+                                if (!await EnsureGameNotRunningBeforeBatchAsync(cumulativeProcessed, grandTotal, cumulativeFailed, batchNum, batchTotal))
+                                {
+                                    stoppedBecauseGameRunning = true;
+                                    allOk = false;
+                                    break;
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                wasCancelled = true;
+                                allOk = false;
+                                break;
+                            }
+
                             var slice = slices[b];
                             File.Copy(slice.BatchDbPath, recDbPath, overwrite: true);
                             if (File.Exists(genDbPath)) File.Delete(genDbPath);
+
+                            onEvent(new WarmerEvent(
+                                "batch",
+                                Done: cumulativeProcessed,
+                                Total: grandTotal,
+                                Failed: cumulativeFailed,
+                                BatchIndex: batchNum,
+                                BatchCount: batchTotal));
 
                             int batchLastProcessed = 0;
                             int batchLastSucceeded = 0;
@@ -1265,57 +1724,76 @@ public class ProtonRunner
                             bool isFirstBatch = (b == 0);
                             bool isLastBatch = (b == slices.Count - 1);
 
-                            bool batchOk = await RunSingleWarmerPassAsync(
-                                game,
-                                workDir,
-                                ev =>
-                                {
-                                    if (ev.Event == "init")
+                            bool batchOk;
+                            try
+                            {
+                                batchOk = await RunSingleWarmerPassAsync(
+                                    game,
+                                    workDir,
+                                    ev =>
                                     {
-                                        if (isFirstBatch) onEvent(ev);
-                                        return;
-                                    }
-                                    if (ev.Event == "start")
-                                    {
-                                        if (isFirstBatch) onEvent(new WarmerEvent("start", Total: grandTotal));
-                                        return;
-                                    }
-                                    if (ev.Event == "error")
-                                    {
-                                        onEvent(ev);
-                                        return;
-                                    }
-                                    if (ev.Event == "progress")
-                                    {
-                                        int rawDone = ev.Done ?? 0;
-                                        int adjProcessed = Math.Clamp(rawDone - slice.SkipPrefixCount, 0, slice.ExecutableItemCount);
-                                        int adjFail = Math.Max(0, ev.Failed ?? 0);
-                                        batchLastProcessed = adjProcessed;
-                                        batchLastFailed = adjFail;
-                                        batchLastSucceeded = Math.Max(0, adjProcessed - adjFail);
-                                        onEvent(new WarmerEvent(
-                                            "progress",
-                                            Done: cumulativeProcessed + adjProcessed,
-                                            Total: grandTotal,
-                                            Failed: cumulativeFailed + adjFail));
-                                        return;
-                                    }
-                                    if (ev.Event == "done")
-                                    {
-                                        int rawSucceeded = ev.Done ?? 0;
-                                        int adjFail = Math.Max(0, ev.Failed ?? 0);
-                                        int adjSucceeded = Math.Clamp(rawSucceeded - slice.SkipPrefixCount, 0, slice.ExecutableItemCount);
-                                        batchLastSucceeded = adjSucceeded;
-                                        batchLastFailed = adjFail;
-                                        batchLastProcessed = Math.Min(slice.ExecutableItemCount, adjSucceeded + adjFail);
-                                        return;
-                                    }
-                                },
-                                cancellationToken,
-                                isIncrementalRun: isFirstBatch ? isIncrementalRun : true,
-                                startAt: slice.SkipPrefixCount,
-                                maxNvidiaPartBytes: maxNvidiaPartBytes,
-                                preserveExistingCache: preserveExistingCache);
+                                        if (ev.Event == "init")
+                                        {
+                                            if (isFirstBatch)
+                                                onEvent(ev with { BatchIndex = batchNum, BatchCount = batchTotal });
+                                            return;
+                                        }
+                                        if (ev.Event == "start")
+                                        {
+                                            if (isFirstBatch)
+                                                onEvent(new WarmerEvent("start", Total: grandTotal, BatchIndex: batchNum, BatchCount: batchTotal));
+                                            return;
+                                        }
+                                        if (ev.Event == "error")
+                                        {
+                                            onEvent(ev with { BatchIndex = batchNum, BatchCount = batchTotal });
+                                            return;
+                                        }
+                                        if (ev.Event == "progress")
+                                        {
+                                            int rawDone = ev.Done ?? 0;
+                                            int adjProcessed = Math.Clamp(rawDone - slice.SkipPrefixCount, 0, slice.ExecutableItemCount);
+                                            int adjFail = Math.Max(0, ev.Failed ?? 0);
+                                            batchLastProcessed = adjProcessed;
+                                            batchLastFailed = adjFail;
+                                            batchLastSucceeded = Math.Max(0, adjProcessed - adjFail);
+                                            onEvent(new WarmerEvent(
+                                                "progress",
+                                                Done: cumulativeProcessed + adjProcessed,
+                                                Total: grandTotal,
+                                                Failed: cumulativeFailed + adjFail,
+                                                BatchIndex: batchNum,
+                                                BatchCount: batchTotal));
+                                            return;
+                                        }
+                                        if (ev.Event == "done")
+                                        {
+                                            int rawSucceeded = ev.Done ?? 0;
+                                            int adjFail = Math.Max(0, ev.Failed ?? 0);
+                                            int adjSucceeded = Math.Clamp(rawSucceeded - slice.SkipPrefixCount, 0, slice.ExecutableItemCount);
+                                            batchLastSucceeded = adjSucceeded;
+                                            batchLastFailed = adjFail;
+                                            batchLastProcessed = Math.Min(slice.ExecutableItemCount, adjSucceeded + adjFail);
+                                            return;
+                                        }
+                                    },
+                                    cancellationToken,
+                                    isIncrementalRun: isFirstBatch ? isIncrementalRun : true,
+                                    startAt: slice.SkipPrefixCount,
+                                    maxNvidiaPartBytes: maxNvidiaPartBytes,
+                                    preserveExistingCache: preserveExistingCache,
+                                    allowCacheReset: isFirstBatch,
+                                    sessionPin: sessionPin);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                cumulativeProcessed += batchLastProcessed;
+                                cumulativeSucceeded += batchLastSucceeded;
+                                cumulativeFailed += batchLastFailed;
+                                wasCancelled = true;
+                                allOk = false;
+                                break;
+                            }
 
                             cumulativeProcessed += batchLastProcessed;
                             cumulativeSucceeded += batchLastSucceeded;
@@ -1327,23 +1805,41 @@ public class ProtonRunner
                                 break;
                             }
 
+                            completedBatches++;
+                            try { onBatchCompleted?.Invoke(slice, batchNum, batchTotal); } catch { }
+
                             if (!isLastBatch)
                             {
                                 onEvent(new WarmerEvent(
                                     "progress",
                                     Done: cumulativeProcessed,
                                     Total: grandTotal,
-                                    Failed: cumulativeFailed));
+                                    Failed: cumulativeFailed,
+                                    BatchIndex: batchNum,
+                                    BatchCount: batchTotal));
                             }
                         }
 
-                        onEvent(new WarmerEvent(
-                            "done",
-                            Done: cumulativeSucceeded,
-                            Total: grandTotal,
-                            Failed: cumulativeFailed));
+                        if (!wasCancelled && !stoppedBecauseGameRunning)
+                        {
+                            onEvent(new WarmerEvent(
+                                "done",
+                                Done: cumulativeSucceeded,
+                                Total: grandTotal,
+                                Failed: cumulativeFailed,
+                                BatchIndex: slices.Count,
+                                BatchCount: slices.Count));
+                        }
 
-                        return allOk;
+                        return new WarmerRunResult(
+                            Success: allOk && !wasCancelled && !stoppedBecauseGameRunning,
+                            WasCancelled: wasCancelled,
+                            StoppedBecauseGameRunning: stoppedBecauseGameRunning,
+                            Processed: cumulativeProcessed,
+                            Succeeded: cumulativeSucceeded,
+                            Failed: cumulativeFailed,
+                            CompletedBatches: completedBatches,
+                            TotalBatches: slices.Count);
                     }
                     finally
                     {
@@ -1356,15 +1852,81 @@ public class ProtonRunner
             }
         }
 
-        return await RunSingleWarmerPassAsync(
-            game,
-            workDir,
-            onEvent,
-            cancellationToken,
-            isIncrementalRun,
-            startAt: 0,
-            maxNvidiaPartBytes: maxNvidiaPartBytes,
-            preserveExistingCache: preserveExistingCache);
+        int singleProcessed = 0;
+        int singleSucceeded = 0;
+        int singleFailed = 0;
+
+        try
+        {
+            if (!await EnsureGameNotRunningBeforeBatchAsync(0, 0, 0, null, null))
+            {
+                return new WarmerRunResult(
+                    Success: false,
+                    WasCancelled: false,
+                    StoppedBecauseGameRunning: true,
+                    Processed: 0,
+                    Succeeded: 0,
+                    Failed: 0,
+                    CompletedBatches: 0,
+                    TotalBatches: 1);
+            }
+
+            bool singleOk = await RunSingleWarmerPassAsync(
+                game,
+                workDir,
+                ev =>
+                {
+                    if (ev.Event == "progress")
+                    {
+                        singleProcessed = Math.Max(0, ev.Done ?? 0);
+                        singleFailed = Math.Max(0, ev.Failed ?? 0);
+                        singleSucceeded = Math.Max(0, singleProcessed - singleFailed);
+                    }
+                    else if (ev.Event == "done")
+                    {
+                        singleSucceeded = Math.Max(0, ev.Done ?? 0);
+                        singleFailed = Math.Max(0, ev.Failed ?? 0);
+                        singleProcessed = singleSucceeded + singleFailed;
+                    }
+                    onEvent(ev);
+                },
+                cancellationToken,
+                isIncrementalRun,
+                startAt: 0,
+                maxNvidiaPartBytes: maxNvidiaPartBytes,
+                preserveExistingCache: preserveExistingCache,
+                allowCacheReset: true,
+                sessionPin: null);
+
+            return new WarmerRunResult(
+                Success: singleOk,
+                WasCancelled: false,
+                StoppedBecauseGameRunning: false,
+                Processed: singleProcessed,
+                Succeeded: singleSucceeded,
+                Failed: singleFailed,
+                CompletedBatches: singleOk ? 1 : 0,
+                TotalBatches: 1);
+        }
+        catch (OperationCanceledException)
+        {
+            return new WarmerRunResult(
+                Success: false,
+                WasCancelled: true,
+                StoppedBecauseGameRunning: false,
+                Processed: singleProcessed,
+                Succeeded: singleSucceeded,
+                Failed: singleFailed,
+                CompletedBatches: 0,
+                TotalBatches: 1);
+        }
+    }
+
+    private sealed class WarmerSessionPin
+    {
+        public bool Initialized;
+        public bool DisableNvidiaPromo;
+        public IReadOnlyList<NvidiaDictSeed>? NvidiaDictSeeds;
     }
 
     private static async Task<bool> RunSingleWarmerPassAsync(
@@ -1375,7 +1937,9 @@ public class ProtonRunner
         bool isIncrementalRun,
         int startAt,
         long maxNvidiaPartBytes,
-        bool preserveExistingCache = false)
+        bool preserveExistingCache = false,
+        bool allowCacheReset = true,
+        WarmerSessionPin? sessionPin = null)
     {
         string? warmerExe = FindWarmerBinary();
         if (warmerExe == null)
@@ -1403,11 +1967,17 @@ public class ProtonRunner
         }
         else if (game.Source == GameSource.Steam)
         {
-            compatData = Path.Combine(compatClient, "steamapps", "compatdata", rawId);
+            string gameLibraryRoot = ResolveSteamLibraryRoot(game.Id, game.InstallPath, game.PrefixPath);
+            compatData = Path.Combine(gameLibraryRoot, "steamapps", "compatdata", rawId);
         }
         else
         {
             compatData = Path.Combine(Shaderless.Core.AppPaths.DataDir, "prefixes", game.Id);
+        }
+
+        if (game.Source == GameSource.Steam)
+        {
+            try { CleanupStrandedWrongLibrarySteamCache(game); } catch { }
         }
 
         string gameCompatData = compatData;
@@ -1486,15 +2056,34 @@ public class ProtonRunner
         bool hasAntiCheat = Shaderless.Core.Games.RecorderManager.DetectAntiCheat(game) != Shaderless.Engine.AntiCheat.None;
 
         // Capture any existing NVIDIA Zstandard dictionary (_NVDICT_) and descriptor-promotion compiler mode before a full reset
-        // deletes old cache files, so newly compiled shaders produce 100% matching (k0, k1) TOC keys and dictionary IDs.
+        // deletes old cache files, and pin them across Batches 1..N so packing Batch 1's runtime buckets never flips Batch 2's mode.
         var nvidiaDonorRoots = GetNvidiaDictionaryDonorRoots(game, glCache, gameCompatData);
-        var nvidiaDictSeed = CaptureNvidiaDictionarySeed(nvidiaDonorRoots);
-        bool disableNvidiaPromo = ShouldDisableNvidiaDescriptorPromotion(game, glCache, nvidiaDonorRoots, gameCompatData);
         string? explicitNvPromo = null;
         if (launcherEnv.TryGetValue("__GL_0x9e7d4a", out string? rawNvPromo) && !string.IsNullOrWhiteSpace(rawNvPromo))
         {
             explicitNvPromo = rawNvPromo.Trim();
-            disableNvidiaPromo = string.Equals(explicitNvPromo, "0", StringComparison.Ordinal);
+        }
+
+        IReadOnlyList<NvidiaDictSeed>? nvidiaDictSeeds;
+        bool disableNvidiaPromo;
+        if (sessionPin is { Initialized: true })
+        {
+            nvidiaDictSeeds = sessionPin.NvidiaDictSeeds;
+            disableNvidiaPromo = sessionPin.DisableNvidiaPromo;
+        }
+        else
+        {
+            nvidiaDictSeeds = CaptureNvidiaDictionarySeeds(nvidiaDonorRoots);
+            disableNvidiaPromo = explicitNvPromo != null
+                ? string.Equals(explicitNvPromo, "0", StringComparison.Ordinal)
+                : ShouldDisableNvidiaDescriptorPromotion(game, glCache, nvidiaDonorRoots, gameCompatData);
+
+            if (sessionPin != null)
+            {
+                sessionPin.NvidiaDictSeeds = nvidiaDictSeeds;
+                sessionPin.DisableNvidiaPromo = disableNvidiaPromo;
+                sessionPin.Initialized = true;
+            }
         }
 
         string shaderCodegenEnvSuffix = BuildShaderCodegenEnvStampSuffix(launcherEnv);
@@ -1512,11 +2101,13 @@ public class ProtonRunner
             hasAntiCheat ? null : game.InstallPath,
             preserveExistingCache,
             disableNvidiaPromo,
-            shaderCodegenEnvSuffix);
+            shaderCodegenEnvSuffix,
+            allowCacheReset: allowCacheReset,
+            resetGame: game);
 
         // If PrepareDriverCachesForWarmer reset glCache (or glCache is brand-new), seed the captured _NVDICT_ so
         // libnvidia-glcore.so compresses every newly compiled shader with the matching dictionary ID.
-        ApplyNvidiaDictionarySeed(glCache, nvidiaDictSeed);
+        ApplyNvidiaDictionarySeeds(glCache, nvidiaDictSeeds);
 
         // Copy warmer binary to match the game's executable name so VKD3D-Proton and drivers key the cache identically
         string targetExe = Path.Combine(workDir, exeName);
@@ -1680,7 +2271,32 @@ public class ProtonRunner
         catch (OperationCanceledException)
         {
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-            return false;
+            KillWarmerProcessesInWorkDir(workDir);
+            try { process.WaitForExit(1500); } catch { }
+
+            // Delete any incomplete .cache.write left by the abruptly terminated warmer pass while keeping completed batches intact
+            try
+            {
+                if (Directory.Exists(vkd3dCache))
+                {
+                    foreach (var writeFile in Directory.GetFiles(vkd3dCache, "*.cache.write"))
+                        try { File.Delete(writeFile); } catch { }
+                }
+            }
+            catch { }
+
+            // Pack and install everything compiled so far (including completed batches & valid NVDC records)
+            try
+            {
+                FinalizeDriverCaches(targetCachePath, vkd3dCache, glCache, hasAntiCheat ? null : gameExeDir, maxNvidiaPartBytes, hasAntiCheat ? null : game.InstallPath);
+                InstallCachesWhereGameReads(game, vkd3dCache, glCache);
+                EnsureProtonLocalShaderCacheSetting(gameCompatData, protonPath);
+                if (!string.Equals(compatData, gameCompatData, StringComparison.Ordinal))
+                    EnsureProtonLocalShaderCacheSetting(compatData, protonPath);
+            }
+            catch { }
+
+            throw;
         }
         catch (Exception ex)
         {
@@ -3317,9 +3933,7 @@ public class ProtonRunner
 
         string savedDriver = savedRuntimeStamp[..savedPipe];
         string currentDriver = currentRuntimeStamp[..currentPipe];
-        if (!string.Equals(savedDriver, "Unknown", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(currentDriver, "Unknown", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(savedDriver, currentDriver, StringComparison.Ordinal))
+        if (DriverFingerprint.CompareStamps(savedDriver, currentDriver) != null)
         {
             return false;
         }
@@ -3487,12 +4101,16 @@ public class ProtonRunner
     /// Returns true if Shaderless itself has compiled and stamped shader caches for <paramref name="game"/>
     /// (distinguishing Shaderless pre-compilations from Steam's own downloaded or gameplay-generated shader caches).
     /// </summary>
-    public static bool HasShaderlessCompiledArtifacts(GameInfo game, string? steamRoot = null)
+    public static bool HasShaderlessCompiledArtifacts(
+        GameInfo game,
+        string? steamRoot = null,
+        string? homeDir = null,
+        string? xdgDataHome = null)
     {
         try
         {
             string targetCachePath = game.Source == GameSource.Steam
-                ? Path.Combine(steamRoot ?? ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath), "steamapps", "shadercache", game.RawId)
+                ? GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath, homeDir, xdgDataHome, steamRootOverride: steamRoot)
                 : GetNonSteamShaderCachePath(game.Id, game.PrefixPath);
 
             if (!string.IsNullOrEmpty(targetCachePath) && Directory.Exists(targetCachePath))
@@ -3503,6 +4121,13 @@ public class ProtonRunner
                 {
                     return true;
                 }
+            }
+
+            if (game.Source == GameSource.Steam &&
+                string.IsNullOrEmpty(steamRoot) &&
+                HasStrandedWrongLibrarySteamCache(game, targetCachePath, homeDir, xdgDataHome))
+            {
+                return false;
             }
 
             if (File.Exists(Shaderless.Core.Games.RecorderManager.WarmedKeysPath(game.Id)) ||
@@ -3524,23 +4149,9 @@ public class ProtonRunner
     {
         try
         {
-            string targetCachePath;
-            if (game.Source == GameSource.Steam)
-            {
-                if (homeDir == null && xdgDataHome == null)
-                {
-                    targetCachePath = GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath);
-                }
-                else
-                {
-                    string sr = GetAllSteamRoots(homeDir, xdgDataHome).FirstOrDefault() ?? ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath);
-                    targetCachePath = Path.Combine(sr, "steamapps", "shadercache", game.RawId);
-                }
-            }
-            else
-            {
-                targetCachePath = GetNonSteamShaderCachePath(game.Id, game.PrefixPath);
-            }
+            string targetCachePath = game.Source == GameSource.Steam
+                ? GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath, homeDir, xdgDataHome)
+                : GetNonSteamShaderCachePath(game.Id, game.PrefixPath);
             string stampFile = Path.Combine(targetCachePath, "shaderless_runtime.stamp");
             string legacyStampFile = Path.Combine(targetCachePath, "scskiller_runtime.stamp");
             if (!File.Exists(stampFile) && File.Exists(legacyStampFile))
@@ -3572,11 +4183,25 @@ public class ProtonRunner
                     d3d12CoreSig = $"{new FileInfo(d3d12Core).Length}";
             }
 
-            string nvidiaVer = File.Exists("/sys/module/nvidia/version")
-                ? File.ReadAllText("/sys/module/nvidia/version").Trim()
-                : "default";
+            string nvidiaVer = DriverFingerprint.DetectRuntimeCacheDriverToken();
 
-            bool disableNvidiaPromo = ShouldDisableNvidiaDescriptorPromotion(game);
+            string targetGlCache = Path.Combine(targetCachePath, "nvidiav1", "GLCache");
+            string? resolvedCompatData = null;
+            if (!string.IsNullOrEmpty(game.PrefixPath))
+            {
+                resolvedCompatData = game.PrefixPath.EndsWith("/pfx", StringComparison.Ordinal) ||
+                                     game.PrefixPath.EndsWith("\\pfx", StringComparison.Ordinal)
+                    ? Path.GetDirectoryName(game.PrefixPath)
+                    : game.PrefixPath;
+            }
+            else if (game.Source == GameSource.Steam)
+            {
+                string? steamAppsDir = Path.GetDirectoryName(Path.GetDirectoryName(targetCachePath));
+                if (!string.IsNullOrEmpty(steamAppsDir))
+                    resolvedCompatData = Path.Combine(steamAppsDir, "compatdata", game.RawId);
+            }
+
+            bool disableNvidiaPromo = ShouldDisableNvidiaDescriptorPromotion(game, targetGlCache, null, resolvedCompatData);
             if (launcherEnv.TryGetValue("__GL_0x9e7d4a", out string? rawNvPromo) && !string.IsNullOrWhiteSpace(rawNvPromo))
             {
                 disableNvidiaPromo = string.Equals(rawNvPromo.Trim(), "0", StringComparison.Ordinal);
@@ -3600,7 +4225,8 @@ public class ProtonRunner
         {
             long exeLen = 0;
             long exeTicks = 0;
-            string exe = game.ExecutablePath;
+            string exe = Shaderless.Core.Games.GameEngineDetector.ResolveRealGameExecutable(game.InstallPath, game.ExecutablePath)
+                ?? game.ExecutablePath;
             if (string.IsNullOrEmpty(exe) && Directory.Exists(game.InstallPath))
                 exe = Shaderless.Core.Games.GameEngineDetector.FindExecutable(game.InstallPath) ?? "";
 
@@ -3641,7 +4267,10 @@ public class ProtonRunner
                         ext.Equals(".bundle", StringComparison.OrdinalIgnoreCase) ||
                         ext.Equals(".archive", StringComparison.OrdinalIgnoreCase) ||
                         ext.Equals(".ba2", StringComparison.OrdinalIgnoreCase) ||
-                        ext.Equals(".forge", StringComparison.OrdinalIgnoreCase))
+                        ext.Equals(".forge", StringComparison.OrdinalIgnoreCase) ||
+                        ext.Equals(".rpkg", StringComparison.OrdinalIgnoreCase) ||
+                        ext.Equals(".bhd", StringComparison.OrdinalIgnoreCase) ||
+                        ext.Equals(".bdt", StringComparison.OrdinalIgnoreCase))
                     {
                         var afi = new FileInfo(file);
                         archiveCount++;
@@ -3701,7 +4330,9 @@ public class ProtonRunner
         string? gameInstallPath = null,
         bool preserveExistingCache = false,
         bool disableNvidiaDescriptorPromotion = false,
-        string shaderCodegenEnvSuffix = "")
+        string shaderCodegenEnvSuffix = "",
+        bool allowCacheReset = true,
+        GameInfo? resetGame = null)
     {
         try
         {
@@ -3709,9 +4340,7 @@ public class ProtonRunner
             string d3d12CoreSig = File.Exists(d3d12CorePath)
                 ? $"{new FileInfo(d3d12CorePath).Length}"
                 : "default";
-            string nvidiaVer = File.Exists("/sys/module/nvidia/version")
-                ? File.ReadAllText("/sys/module/nvidia/version").Trim()
-                : "default";
+            string nvidiaVer = DriverFingerprint.DetectRuntimeCacheDriverToken();
             string promoSuffix = disableNvidiaDescriptorPromotion ? "|nvpromo=0" : string.Empty;
             string envSuffix = string.IsNullOrEmpty(shaderCodegenEnvSuffix) ? string.Empty : shaderCodegenEnvSuffix;
             string currentStamp = $"{protonPath}|{d3d12CoreSig}|{nvidiaVer}{promoSuffix}{envSuffix}";
@@ -3722,8 +4351,9 @@ public class ProtonRunner
                 try { File.Move(legacyStampFile, stampFile, overwrite: false); } catch { }
             }
 
-            bool stampChanged = true;
-            if (File.Exists(stampFile))
+            bool stampExists = File.Exists(stampFile);
+            bool stampChanged = false;
+            if (stampExists)
             {
                 string oldStamp = File.ReadAllText(stampFile).Trim();
                 stampChanged = CompareRuntimeCacheStamps(oldStamp, currentStamp) != null;
@@ -3731,10 +4361,16 @@ public class ProtonRunner
 
             File.WriteAllText(stampFile, currentStamp);
 
-            // A runtime stamp change (driver / Proton / shader launch options) always starts from a clean cache. A full compile (!isIncrementalRun)
-            // does too, unless the caller asks to keep what is already compiled for this same runtime (preserveExistingCache:
-            // e.g. a compile planned from a new recording after a compile from the game files, whose cache still helps).
-            bool resetCache = stampChanged || (!isIncrementalRun && !preserveExistingCache);
+            // Batches 2..N (allowCacheReset == false) must never wipe caches compiled by earlier batches in the same run.
+            // When shaderless_runtime.stamp did not exist yet (!stampExists), match IsRuntimeCacheStampValid (which treats a
+            // missing stamp file as valid) so incremental and preserveExistingCache runs stamp and pack existing caches instead
+            // of wiping them; clean full runs (!isIncrementalRun && !preserveExistingCache) still reset unconditionally.
+            bool resetCache = allowCacheReset && (stampChanged || (!isIncrementalRun && !preserveExistingCache));
+
+            if (resetCache && resetGame != null)
+            {
+                Shaderless.Core.Games.RecorderManager.ClearWarmedKeys(resetGame.Id, resetGame);
+            }
 
             if (Directory.Exists(glCache))
             {
@@ -4136,11 +4772,12 @@ public class ProtonRunner
         {
             long binLen = new FileInfo(binPath).Length;
             long tocLen = new FileInfo(tocPath).Length;
-            if (binLen <= 64 || tocLen < 56 || (tocLen - 32) % 24 != 0)
+            if (binLen <= 64 || tocLen < 56)
                 return 0;
 
             byte[] tocBytes = File.ReadAllBytes(tocPath);
-            if (!IsNvdcHeader(tocBytes))
+            int stride = GetNvdcTocEntryStride(tocBytes);
+            if (stride == 0 || tocBytes.Length < 32 + stride || (tocBytes.Length - 32) % stride != 0)
                 return 0;
 
             ReadOnlySpan<byte> nvDictTag = "_NVDICT_"u8;
@@ -4148,14 +4785,13 @@ public class ProtonRunner
             Span<byte> probe = stackalloc byte[48];
 
             // 1. Check for explicit _NVDICT_ dictionary record
-            for (int pos = 32; pos + 24 <= tocBytes.Length; pos += 24)
+            for (int pos = 32; pos + stride <= tocBytes.Length; pos += stride)
             {
                 if (!tocBytes.AsSpan(pos + 8, 8).SequenceEqual(nvDictTag))
                     continue;
 
-                uint off = BitConverter.ToUInt32(tocBytes, pos + 16);
-                uint plen = BitConverter.ToUInt32(tocBytes, pos + 20);
-                if (off < 32 || plen < 8 || off + 40L > binLen)
+                ReadNvdcTocOffsetAndLength(tocBytes, pos, stride, out long off, out uint plen, out bool validLen);
+                if (!validLen || off < 32 || plen < 8 || off + 40L > binLen)
                     continue;
 
                 binStream.Position = off;
@@ -4173,11 +4809,10 @@ public class ProtonRunner
 
             // 2. Fallback: inspect up to the first 16 Zstd-compressed shader frames (for spill parts without _NVDICT_)
             int checkedFrames = 0;
-            for (int pos = 32; pos + 24 <= tocBytes.Length && checkedFrames < 16; pos += 24, checkedFrames++)
+            for (int pos = 32; pos + stride <= tocBytes.Length && checkedFrames < 16; pos += stride, checkedFrames++)
             {
-                uint off = BitConverter.ToUInt32(tocBytes, pos + 16);
-                uint plen = BitConverter.ToUInt32(tocBytes, pos + 20);
-                if (off < 32 || plen < 14 || off + 46L > binLen)
+                ReadNvdcTocOffsetAndLength(tocBytes, pos, stride, out long off, out uint plen, out bool validLen);
+                if (!validLen || off < 32 || plen < 14 || off + 46L > binLen)
                     continue;
 
                 binStream.Position = off;
@@ -4217,9 +4852,10 @@ public class ProtonRunner
         try
         {
             byte[] tocBytes = File.ReadAllBytes(tocPath);
-            if (!IsNvdcHeader(tocBytes)) return false;
+            int stride = GetNvdcTocEntryStride(tocBytes);
+            if (stride == 0 || (tocBytes.Length - 32) % stride != 0) return false;
             ReadOnlySpan<byte> nvDictTag = "_NVDICT_"u8;
-            for (int pos = 32; pos + 24 <= tocBytes.Length; pos += 24)
+            for (int pos = 32; pos + stride <= tocBytes.Length; pos += stride)
             {
                 if (tocBytes.AsSpan(pos + 8, 8).SequenceEqual(nvDictTag))
                     return true;
@@ -4250,6 +4886,8 @@ public class ProtonRunner
         }
 
         AddRoot(glCache);
+        if (game.Source == GameSource.Steam)
+            AddRoot(Path.Combine(GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath), "nvidiav1", "GLCache"));
         if (!string.IsNullOrEmpty(game.GlCachePath))
             AddRoot(Path.Combine(game.GlCachePath, "GLCache"));
         if (!string.IsNullOrEmpty(game.PrefixPath))
@@ -4286,18 +4924,18 @@ public class ProtonRunner
             if (!File.Exists(binPath) || !File.Exists(tocPath)) return false;
             long binLen = new FileInfo(binPath).Length;
             byte[] tocBytes = File.ReadAllBytes(tocPath);
-            if (!IsNvdcHeader(tocBytes)) return false;
+            int stride = GetNvdcTocEntryStride(tocBytes);
+            if (stride == 0 || (tocBytes.Length - 32) % stride != 0) return false;
 
             ReadOnlySpan<byte> nvDictTag = "_NVDICT_"u8;
-            for (int pos = 32; pos + 24 <= tocBytes.Length; pos += 24)
+            for (int pos = 32; pos + stride <= tocBytes.Length; pos += stride)
             {
                 if (!tocBytes.AsSpan(pos + 8, 8).SequenceEqual(nvDictTag))
                     continue;
 
-                uint off = BitConverter.ToUInt32(tocBytes, pos + 16);
-                uint plen = BitConverter.ToUInt32(tocBytes, pos + 20);
+                ReadNvdcTocOffsetAndLength(tocBytes, pos, stride, out long off, out uint plen, out bool validLen);
                 long recLen = 32L + plen;
-                if (off < 32 || plen < 8 || recLen > 16 * 1024 * 1024 || off + recLen > binLen)
+                if (!validLen || off < 32 || plen < 8 || recLen > 16 * 1024 * 1024 || off + recLen > binLen)
                     continue;
 
                 byte[] rec = new byte[recLen];
@@ -4323,10 +4961,8 @@ public class ProtonRunner
                 if (id == 0) continue;
 
                 header32 = tocBytes[..32];
-                tocEntry24 = new byte[24];
-                Buffer.BlockCopy(tocBytes, pos, tocEntry24, 0, 16);
-                BitConverter.TryWriteBytes(tocEntry24.AsSpan(16, 4), 32u);
-                BitConverter.TryWriteBytes(tocEntry24.AsSpan(20, 4), plen);
+                tocEntry24 = new byte[stride];
+                WriteNvdcTocEntry(tocEntry24, tocBytes.AsSpan(pos, 16), stride, 32L, plen);
                 binRecord = rec;
                 dictId = id;
                 return true;
@@ -4337,8 +4973,9 @@ public class ProtonRunner
         return false;
     }
 
-    public static NvidiaDictSeed? CaptureNvidiaDictionarySeed(IEnumerable<string> glCacheRoots)
+    public static IReadOnlyList<NvidiaDictSeed> CaptureNvidiaDictionarySeeds(IEnumerable<string> glCacheRoots)
     {
+        var results = new List<NvidiaDictSeed>();
         try
         {
             var leafCandidates = new Dictionary<string, (DateTime NewestUtc, List<(string Bin, string Toc)> Pairs)>(StringComparer.Ordinal);
@@ -4374,53 +5011,68 @@ public class ProtonRunner
             }
 
             if (leafCandidates.Count == 0)
-                return null;
+                return results;
 
-            var activeLeaf = leafCandidates
-                .OrderByDescending(kv => kv.Value.NewestUtc)
-                .First();
+            DateTime maxNewestUtc = leafCandidates.Values.Max(v => v.NewestUtc);
+            var scoredLeaves = new List<(NvidiaDictSeed Seed, long TotalBytes, DateTime NewestUtc)>();
 
-            var bytesByDict = new Dictionary<uint, long>();
-            var seedsByDict = new Dictionary<uint, NvidiaDictSeed>();
-            var seenInodes = new HashSet<(uint, uint, ulong)>();
-
-            foreach (var (bin, toc) in activeLeaf.Value.Pairs)
+            foreach (var kv in leafCandidates)
             {
-                uint dId = TryGetNvidiaCacheDictId(bin, toc);
-                if (dId == 0) continue;
+                var bytesByDict = new Dictionary<uint, long>();
+                var seedsByDict = new Dictionary<uint, NvidiaDictSeed>();
+                var seenInodes = new HashSet<(uint, uint, ulong)>();
+                long leafTotalBytes = 0;
 
-                long addBytes = 0;
-                if (TryGetLinuxFileIdentity(bin, out var ino, out long statLen))
+                foreach (var (bin, toc) in kv.Value.Pairs)
                 {
-                    if (seenInodes.Add(ino)) addBytes = statLen;
-                }
-                else
-                {
-                    addBytes = new FileInfo(bin).Length;
+                    uint dId = TryGetNvidiaCacheDictId(bin, toc);
+                    if (dId == 0) continue;
+
+                    long addBytes = 0;
+                    if (TryGetLinuxFileIdentity(bin, out var ino, out long statLen))
+                    {
+                        if (seenInodes.Add(ino)) addBytes = statLen;
+                    }
+                    else
+                    {
+                        addBytes = new FileInfo(bin).Length;
+                    }
+
+                    leafTotalBytes += addBytes;
+                    bytesByDict[dId] = bytesByDict.GetValueOrDefault(dId) + addBytes;
+
+                    if (!seedsByDict.ContainsKey(dId) &&
+                        TryExtractNvidiaDictRecord(bin, toc, out uint extractedId, out byte[] hdr32, out byte[] toc24, out byte[] binRec) &&
+                        extractedId == dId)
+                    {
+                        seedsByDict[dId] = new NvidiaDictSeed(kv.Key, dId, hdr32, toc24, binRec);
+                    }
                 }
 
-                bytesByDict[dId] = bytesByDict.GetValueOrDefault(dId) + addBytes;
+                if (seedsByDict.Count == 0)
+                    continue;
 
-                if (!seedsByDict.ContainsKey(dId) &&
-                    TryExtractNvidiaDictRecord(bin, toc, out uint extractedId, out byte[] hdr32, out byte[] toc24, out byte[] binRec) &&
-                    extractedId == dId)
-                {
-                    seedsByDict[dId] = new NvidiaDictSeed(activeLeaf.Key, dId, hdr32, toc24, binRec);
-                }
+                var bestForLeaf = seedsByDict.Values
+                    .OrderByDescending(s => bytesByDict.GetValueOrDefault(s.DictId))
+                    .First();
+                scoredLeaves.Add((bestForLeaf, leafTotalBytes, kv.Value.NewestUtc));
             }
 
-            if (seedsByDict.Count == 0)
-                return null;
+            foreach (var item in scoredLeaves
+                         .OrderByDescending(x => (maxNewestUtc - x.NewestUtc).TotalHours <= 24.0)
+                         .ThenByDescending(x => x.TotalBytes)
+                         .ThenByDescending(x => x.NewestUtc))
+            {
+                results.Add(item.Seed);
+            }
+        }
+        catch { }
 
-            return seedsByDict.Values
-                .OrderByDescending(s => bytesByDict.GetValueOrDefault(s.DictId))
-                .First();
-        }
-        catch
-        {
-            return null;
-        }
+        return results;
     }
+
+    public static NvidiaDictSeed? CaptureNvidiaDictionarySeed(IEnumerable<string> glCacheRoots) =>
+        CaptureNvidiaDictionarySeeds(glCacheRoots).FirstOrDefault();
 
     public static bool ApplyNvidiaDictionarySeed(string glCache, NvidiaDictSeed? seed)
     {
@@ -4429,16 +5081,16 @@ public class ProtonRunner
 
         try
         {
-            if (Directory.Exists(glCache))
+            string leafDir = Path.Combine(glCache, seed.RelativeLeafDir);
+            if (Directory.Exists(leafDir))
             {
-                foreach (var existingToc in Directory.EnumerateFiles(glCache, "*.toc", SearchOption.AllDirectories))
+                foreach (var existingToc in Directory.EnumerateFiles(leafDir, "*.toc"))
                 {
                     if (HasNvidiaDictEntry(existingToc))
                         return false;
                 }
             }
 
-            string leafDir = Path.Combine(glCache, seed.RelativeLeafDir);
             Directory.CreateDirectory(leafDir);
             string mergedBin = Path.Combine(leafDir, "steamapp_merged_shader_cache.bin");
             string mergedToc = Path.Combine(leafDir, "steamapp_merged_shader_cache.toc");
@@ -4452,7 +5104,7 @@ public class ProtonRunner
             using (var tocFs = new FileStream(mergedToc, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 tocFs.Write(seed.Header32, 0, 32);
-                tocFs.Write(seed.TocEntry24, 0, 24);
+                tocFs.Write(seed.TocEntry24, 0, seed.TocEntry24.Length);
             }
 
             return true;
@@ -4461,6 +5113,20 @@ public class ProtonRunner
         {
             return false;
         }
+    }
+
+    public static bool ApplyNvidiaDictionarySeeds(string glCache, IReadOnlyList<NvidiaDictSeed>? seeds)
+    {
+        if (seeds == null || seeds.Count == 0 || string.IsNullOrWhiteSpace(glCache))
+            return false;
+
+        bool appliedAny = false;
+        foreach (var seed in seeds)
+        {
+            if (ApplyNvidiaDictionarySeed(glCache, seed))
+                appliedAny = true;
+        }
+        return appliedAny;
     }
 
     public static bool SeedNvidiaDictionaryForWarmer(string glCache, IEnumerable<string>? donorGlCacheRoots = null)
@@ -4498,8 +5164,8 @@ public class ProtonRunner
                 }
                 else if (game.Source == GameSource.Steam)
                 {
-                    string compatClient = ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath);
-                    compatData = Path.Combine(compatClient, "steamapps", "compatdata", game.RawId);
+                    string gameLibraryRoot = ResolveSteamLibraryRoot(game.Id, game.InstallPath, game.PrefixPath);
+                    compatData = Path.Combine(gameLibraryRoot, "steamapps", "compatdata", game.RawId);
                 }
             }
 
@@ -4788,16 +5454,21 @@ public class ProtonRunner
             return;
         }
 
-        if (!IsNvdcHeader(tocBytes))
+        int stride = GetNvdcTocEntryStride(tocBytes);
+        if (stride == 0 || (tocBytes.Length - 32) % stride != 0)
             return;
 
-        int totalEntries = (tocBytes.Length - 32) / 24;
+        int totalEntries = (tocBytes.Length - 32) / stride;
         if (totalEntries <= 0)
             return;
 
-        int step = Math.Max(1, totalEntries / Math.Max(1, maxSamplesPerToc));
+        int step = Math.Max(1, totalEntries / Math.Max(1, maxSamplesPerToc * 4));
+        int sampledInToc = 0;
         ReadOnlySpan<byte> nvDictTag = "_NVDICT_"u8;
         ReadOnlySpan<byte> d3d12DescBufTag = "4b51426e5b24e765: true"u8;
+        ReadOnlySpan<byte> rtPipelineModelTag = "8a1b6d14085aac9b: 0x0000000010000000"u8;
+        ReadOnlySpan<byte> rtZeroPromoMaskLf = "0ca619f0d20992cd: 0\n"u8;
+        ReadOnlySpan<byte> rtZeroPromoMaskCr = "0ca619f0d20992cd: 0\r"u8;
         ReadOnlySpan<byte> promoKeyTag = "03105bcbd882737e:"u8;
 
         try
@@ -4805,19 +5476,18 @@ public class ProtonRunner
             using var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             long binLen = fs.Length;
 
-            for (int idx = 0; idx < totalEntries; idx += step)
+            for (int idx = 0; idx < totalEntries && sampledInToc < maxSamplesPerToc; idx += step)
             {
-                int pos = 32 + idx * 24;
-                if (pos + 24 > tocBytes.Length)
+                int pos = 32 + idx * stride;
+                if (pos + stride > tocBytes.Length)
                     break;
 
                 if (tocBytes.AsSpan(pos + 8, 8).SequenceEqual(nvDictTag))
                     continue;
 
-                uint off = BitConverter.ToUInt32(tocBytes, pos + 16);
-                uint plen = BitConverter.ToUInt32(tocBytes, pos + 20);
+                ReadNvdcTocOffsetAndLength(tocBytes, pos, stride, out long off, out uint plen, out bool validLen);
                 long recLen = 32L + plen;
-                if (off < 32 || plen < 16 || plen > 2 * 1024 * 1024 || off + recLen > binLen)
+                if (!validLen || off < 32 || plen < 16 || plen > 2 * 1024 * 1024 || off + recLen > binLen)
                     continue;
 
                 byte[] rec = System.Buffers.ArrayPool<byte>.Shared.Rent((int)recLen);
@@ -4865,6 +5535,17 @@ public class ProtonRunner
                     if (text.IndexOf(d3d12DescBufTag) < 0)
                         continue;
 
+                    // Ray-Tracing (VK_KHR_ray_tracing_pipeline) shaders always emit 03105bcbd882737e: 0 (with
+                    // 8a1b6d14085aac9b: 0x0000000010000000 and 0ca619f0d20992cd: 0) even when descriptor promotion (127)
+                    // is enabled for Graphics and Compute pipelines. Skip RT records so RT-heavy runtime deltas never
+                    // false-trigger __GL_0x9e7d4a=0.
+                    if (text.IndexOf(rtPipelineModelTag) >= 0 ||
+                        text.IndexOf(rtZeroPromoMaskLf) >= 0 ||
+                        text.IndexOf(rtZeroPromoMaskCr) >= 0)
+                    {
+                        continue;
+                    }
+
                     int keyPos = text.IndexOf(promoKeyTag);
                     if (keyPos < 0)
                         continue;
@@ -4886,6 +5567,7 @@ public class ProtonRunner
                     {
                         if (val == 0) zeroCount++;
                         else nonZeroCount++;
+                        sampledInToc++;
                     }
                 }
                 finally
@@ -4986,7 +5668,9 @@ public class ProtonRunner
             string mergedToc = Path.Combine(leafDir, "steamapp_merged_shader_cache.toc");
             if (!File.Exists(mergedBin) || !File.Exists(mergedToc)) return;
 
-            if (new FileInfo(mergedToc).Length == 56 && HasNvidiaDictEntry(mergedToc))
+            byte[] mtBytes = File.ReadAllBytes(mergedToc);
+            int stride = GetNvdcTocEntryStride(mtBytes);
+            if (stride > 0 && mtBytes.Length == 32 + stride && HasNvidiaDictEntry(mergedToc))
             {
                 File.Delete(mergedBin);
                 File.Delete(mergedToc);
@@ -5002,16 +5686,25 @@ public class ProtonRunner
         catch { }
     }
 
-    private static string? FindNewestNvidiaLeafDirectory(string? glCacheRoot)
+    private sealed record NvidiaLeafSnapshot(
+        string LeafDir,
+        int Tier,
+        DateTime NewestMtimeUtc,
+        long TotalRoBytes,
+        long PlainBytes,
+        SortedSet<int> PlainParts,
+        Dictionary<string, SortedSet<int>> GamePartsByTag,
+        Dictionary<string, long> GameBytesByTag);
+
+    private static List<NvidiaLeafSnapshot> CollectActiveNvidiaLeaves(string? glCacheRoot, string normPreferred)
     {
+        var result = new List<NvidiaLeafSnapshot>();
         if (string.IsNullOrWhiteSpace(glCacheRoot) || !Directory.Exists(glCacheRoot))
-            return null;
+            return result;
 
         try
         {
-            string? bestDir = null;
-            DateTime bestMtime = DateTime.MinValue;
-
+            var leafMtimes = new Dictionary<string, DateTime>(StringComparer.Ordinal);
             foreach (var binFile in Directory.EnumerateFiles(glCacheRoot, "*.bin", SearchOption.AllDirectories))
             {
                 var fi = new FileInfo(binFile);
@@ -5022,19 +5715,107 @@ public class ProtonRunner
                 string? dir = Path.GetDirectoryName(binFile);
                 if (string.IsNullOrEmpty(dir)) continue;
 
-                if (bestDir == null || fi.LastWriteTimeUtc > bestMtime)
-                {
-                    bestDir = dir;
-                    bestMtime = fi.LastWriteTimeUtc;
-                }
+                if (!leafMtimes.TryGetValue(dir, out DateTime prev) || fi.LastWriteTimeUtc > prev)
+                    leafMtimes[dir] = fi.LastWriteTimeUtc;
             }
 
-            return bestDir;
+            if (leafMtimes.Count == 0)
+                return result;
+
+            var allLeaves = new List<NvidiaLeafSnapshot>();
+            foreach (var (dir, newestMtime) in leafMtimes)
+            {
+                var gameParts = new Dictionary<string, SortedSet<int>>(StringComparer.Ordinal);
+                var gameBytes = new Dictionary<string, long>(StringComparer.Ordinal);
+                var plainParts = new SortedSet<int>();
+                long plainBytes = 0;
+                long totalRoBytes = 0;
+                bool hasPreferredTag = false;
+                bool hasAnyShaderless = false;
+
+                try
+                {
+                    string mergedPath = Path.Combine(dir, "steamapp_merged_shader_cache.bin");
+                    if (File.Exists(mergedPath) && File.Exists(Path.ChangeExtension(mergedPath, ".toc")))
+                    {
+                        long mLen = new FileInfo(mergedPath).Length;
+                        if (mLen > 64)
+                        {
+                            plainBytes += mLen;
+                            totalRoBytes += mLen;
+                        }
+                    }
+
+                    foreach (var binFile in Directory.EnumerateFiles(dir, "shaderless_*.bin"))
+                    {
+                        if (!TryParseShaderlessGamePart(binFile, out string? tag, out int pIdx) || pIdx <= 0)
+                            continue;
+
+                        var fi = new FileInfo(binFile);
+                        if (fi.Length <= 64 || !File.Exists(Path.ChangeExtension(binFile, ".toc")))
+                            continue;
+
+                        hasAnyShaderless = true;
+                        totalRoBytes += fi.Length;
+
+                        if (tag == null)
+                        {
+                            plainParts.Add(pIdx);
+                            plainBytes += fi.Length;
+                        }
+                        else
+                        {
+                            if (!string.IsNullOrEmpty(normPreferred) && string.Equals(tag, normPreferred, StringComparison.Ordinal))
+                                hasPreferredTag = true;
+
+                            if (!gameParts.TryGetValue(tag, out var set))
+                            {
+                                set = new SortedSet<int>();
+                                gameParts[tag] = set;
+                            }
+                            set.Add(pIdx);
+                            gameBytes[tag] = gameBytes.GetValueOrDefault(tag) + fi.Length;
+                        }
+                    }
+
+                    string steamRoPath = Path.Combine(dir, "steam_shader_cache.bin");
+                    if (File.Exists(steamRoPath) && File.Exists(Path.ChangeExtension(steamRoPath, ".toc")))
+                    {
+                        long sLen = new FileInfo(steamRoPath).Length;
+                        if (sLen > 64)
+                            totalRoBytes += sLen;
+                    }
+                }
+                catch { }
+
+                int tier = hasPreferredTag ? 2 : (hasAnyShaderless ? 1 : 0);
+                allLeaves.Add(new NvidiaLeafSnapshot(dir, tier, newestMtime, totalRoBytes, plainBytes, plainParts, gameParts, gameBytes));
+            }
+
+            int maxTier = allLeaves.Max(l => l.Tier);
+            var tierLeaves = allLeaves.Where(l => l.Tier == maxTier).ToList();
+            DateTime maxTierMtime = tierLeaves.Max(l => l.NewestMtimeUtc);
+
+            var ranked = tierLeaves
+                .OrderByDescending(l => (maxTierMtime - l.NewestMtimeUtc).TotalHours <= 24.0)
+                .ThenByDescending(l => l.TotalRoBytes)
+                .ThenByDescending(l => l.NewestMtimeUtc)
+                .ToList();
+
+            if (maxTier >= 1)
+            {
+                result.AddRange(ranked.Where(l => (maxTierMtime - l.NewestMtimeUtc).TotalHours <= 24.0));
+                if (result.Count == 0 && ranked.Count > 0)
+                    result.Add(ranked[0]);
+            }
+            else if (ranked.Count > 0)
+            {
+                result.Add(ranked[0]);
+            }
         }
-        catch
-        {
-            return null;
-        }
+        catch { }
+
+        return result;
     }
 
     public static string BuildNvidiaReadOnlyAppNames(
@@ -5057,58 +5838,38 @@ public class ProtonRunner
             }
         }
 
-        string? leafDir = FindNewestNvidiaLeafDirectory(glCacheRoot);
+        string normPreferred = !string.IsNullOrWhiteSpace(preferredGameTag)
+            ? SanitizeNvidiaGameTag(preferredGameTag)
+            : string.Empty;
+
+        var activeLeaves = CollectActiveNvidiaLeaves(glCacheRoot, normPreferred);
         var gamePartsByTag = new Dictionary<string, SortedSet<int>>(StringComparer.Ordinal);
         var gameBytesByTag = new Dictionary<string, long>(StringComparer.Ordinal);
         var plainParts = new SortedSet<int>();
         long plainBytes = 0;
 
-        if (!string.IsNullOrEmpty(leafDir) && Directory.Exists(leafDir))
+        foreach (var leaf in activeLeaves)
         {
-            try
+            plainBytes += leaf.PlainBytes;
+            foreach (int idx in leaf.PlainParts)
+                plainParts.Add(idx);
+
+            foreach (var kv in leaf.GamePartsByTag)
             {
-                string mergedPath = Path.Combine(leafDir, "steamapp_merged_shader_cache.bin");
-                if (File.Exists(mergedPath) && File.Exists(Path.ChangeExtension(mergedPath, ".toc")))
+                if (!gamePartsByTag.TryGetValue(kv.Key, out var set))
                 {
-                    long mLen = new FileInfo(mergedPath).Length;
-                    if (mLen > 64) plainBytes += mLen;
+                    set = new SortedSet<int>();
+                    gamePartsByTag[kv.Key] = set;
                 }
-
-                foreach (var binFile in Directory.EnumerateFiles(leafDir, "shaderless_*.bin"))
-                {
-                    if (!TryParseShaderlessGamePart(binFile, out string? tag, out int pIdx) || pIdx <= 0)
-                        continue;
-
-                    var fi = new FileInfo(binFile);
-                    if (fi.Length <= 64 || !File.Exists(Path.ChangeExtension(binFile, ".toc")))
-                        continue;
-
-                    if (tag == null)
-                    {
-                        plainParts.Add(pIdx);
-                        plainBytes += fi.Length;
-                    }
-                    else
-                    {
-                        if (!gamePartsByTag.TryGetValue(tag, out var set))
-                        {
-                            set = new SortedSet<int>();
-                            gamePartsByTag[tag] = set;
-                        }
-                        set.Add(pIdx);
-                        gameBytesByTag[tag] = gameBytesByTag.GetValueOrDefault(tag) + fi.Length;
-                    }
-                }
+                foreach (int idx in kv.Value)
+                    set.Add(idx);
             }
-            catch { }
+            foreach (var kv in leaf.GameBytesByTag)
+                gameBytesByTag[kv.Key] = gameBytesByTag.GetValueOrDefault(kv.Key) + kv.Value;
         }
 
         // Order candidate read-only caches with Shaderless caches FIRST so Shaderless's _NVDICT_ always wins
         var candidates = new List<string>();
-        string normPreferred = !string.IsNullOrWhiteSpace(preferredGameTag)
-            ? SanitizeNvidiaGameTag(preferredGameTag)
-            : string.Empty;
-
         if (!string.IsNullOrEmpty(normPreferred) && gamePartsByTag.TryGetValue(normPreferred, out var prefSet))
         {
             foreach (int idx in prefSet)
@@ -5143,18 +5904,22 @@ public class ProtonRunner
         candidates.AddRange(extraTokens);
         candidates.Add("steam_shader_cache");
 
-        // Filter out any on-disk read-only cache whose Zstd dictionary ID conflicts with the highest-priority active dictionary
+        // Filter out any read-only cache whose Zstd dictionary ID conflicts within any active leaf directory
         var names = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        uint activeDictId = 0;
+        uint[] leafActiveDicts = new uint[activeLeaves.Count];
 
         foreach (var candidate in candidates)
         {
             if (string.IsNullOrWhiteSpace(candidate) || !seen.Add(candidate))
                 continue;
 
-            if (!string.IsNullOrEmpty(leafDir))
+            bool conflicts = false;
+            uint[]? candidateDicts = activeLeaves.Count > 0 ? new uint[activeLeaves.Count] : null;
+
+            for (int i = 0; i < activeLeaves.Count; i++)
             {
+                string leafDir = activeLeaves[i].LeafDir;
                 string binPath = Path.Combine(leafDir, candidate + ".bin");
                 string tocPath = Path.Combine(leafDir, candidate + ".toc");
                 if (File.Exists(binPath) && File.Exists(tocPath) && new FileInfo(binPath).Length > 64)
@@ -5162,16 +5927,26 @@ public class ProtonRunner
                     uint dictId = TryGetNvidiaCacheDictId(binPath, tocPath);
                     if (dictId != 0)
                     {
-                        if (activeDictId == 0)
+                        if (leafActiveDicts[i] != 0 && dictId != leafActiveDicts[i])
                         {
-                            activeDictId = dictId;
+                            // Incompatible _NVDICT_ dictionary ID in this leaf: exclude so libnvidia-glcore.so never rejects active cache!
+                            conflicts = true;
+                            break;
                         }
-                        else if (dictId != activeDictId)
-                        {
-                            // Incompatible _NVDICT_ dictionary ID: exclude so libnvidia-glcore.so never rejects active cache!
-                            continue;
-                        }
+                        candidateDicts![i] = dictId;
                     }
+                }
+            }
+
+            if (conflicts)
+                continue;
+
+            if (candidateDicts != null)
+            {
+                for (int i = 0; i < activeLeaves.Count; i++)
+                {
+                    if (leafActiveDicts[i] == 0 && candidateDicts[i] != 0)
+                        leafActiveDicts[i] = candidateDicts[i];
                 }
             }
 
@@ -5190,7 +5965,7 @@ public class ProtonRunner
         try
         {
             string targetCachePath = game.Source == GameSource.Steam
-                ? Path.Combine(steamRoot ?? ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath), "steamapps", "shadercache", game.RawId)
+                ? GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath, steamRootOverride: steamRoot)
                 : GetNonSteamShaderCachePath(game.Id, game.PrefixPath);
 
             string glCache = Path.Combine(targetCachePath, "nvidiav1", "GLCache");
@@ -5226,11 +6001,65 @@ public class ProtonRunner
         return false;
     }
 
-    public static bool IsNvdcHeader(ReadOnlySpan<byte> tocBytes) =>
-        tocBytes.Length >= 32 &&
-        (tocBytes.Length - 32) % 24 == 0 &&
-        ((tocBytes[0] == (byte)'C' && tocBytes[1] == (byte)'D' && tocBytes[2] == (byte)'V' && tocBytes[3] == (byte)'N') ||
-         (tocBytes[0] == (byte)'N' && tocBytes[1] == (byte)'V' && tocBytes[2] == (byte)'D' && tocBytes[3] == (byte)'C'));
+    /// <summary>
+    /// Returns the TOC entry byte stride for a 32-byte NVDC/CDVN header:
+    /// 32 bytes (16B key + uint64 offset + uint64 length) when the major format version at header[6..8] >= 4 (NVIDIA 620.85+),
+    /// or 24 bytes (16B key + uint32 offset + uint32 length) for NVDC v1..v3.
+    /// Returns 0 if length &lt; 32 or magic is neither "CDVN" nor "NVDC".
+    /// </summary>
+    public static int GetNvdcTocEntryStride(ReadOnlySpan<byte> headerOrToc)
+    {
+        if (headerOrToc.Length < 32)
+            return 0;
+
+        bool validMagic =
+            (headerOrToc[0] == (byte)'C' && headerOrToc[1] == (byte)'D' && headerOrToc[2] == (byte)'V' && headerOrToc[3] == (byte)'N') ||
+            (headerOrToc[0] == (byte)'N' && headerOrToc[1] == (byte)'V' && headerOrToc[2] == (byte)'D' && headerOrToc[3] == (byte)'C');
+        if (!validMagic)
+            return 0;
+
+        ushort majorVer = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(headerOrToc.Slice(6, 2));
+        return majorVer >= 4 ? 32 : 24;
+    }
+
+    public static bool IsNvdcHeader(ReadOnlySpan<byte> tocBytes)
+    {
+        int stride = GetNvdcTocEntryStride(tocBytes);
+        return stride > 0 && (tocBytes.Length - 32) % stride == 0;
+    }
+
+    private static void ReadNvdcTocOffsetAndLength(ReadOnlySpan<byte> tocBytes, int pos, int stride, out long offset, out uint payloadLen, out bool validLen)
+    {
+        if (stride == 32)
+        {
+            ulong rawOff = BitConverter.ToUInt64(tocBytes.Slice(pos + 16, 8));
+            ulong rawLen = BitConverter.ToUInt64(tocBytes.Slice(pos + 24, 8));
+            validLen = rawOff <= long.MaxValue && rawLen <= uint.MaxValue;
+            offset = validLen ? (long)rawOff : -1;
+            payloadLen = validLen ? (uint)rawLen : 0;
+        }
+        else
+        {
+            offset = BitConverter.ToUInt32(tocBytes.Slice(pos + 16, 4));
+            payloadLen = BitConverter.ToUInt32(tocBytes.Slice(pos + 20, 4));
+            validLen = true;
+        }
+    }
+
+    private static void WriteNvdcTocEntry(Span<byte> dst, ReadOnlySpan<byte> key16, int stride, long offset, uint payloadLen)
+    {
+        key16.Slice(0, 16).CopyTo(dst);
+        if (stride == 32)
+        {
+            BitConverter.TryWriteBytes(dst.Slice(16, 8), (ulong)offset);
+            BitConverter.TryWriteBytes(dst.Slice(24, 8), (ulong)payloadLen);
+        }
+        else
+        {
+            BitConverter.TryWriteBytes(dst.Slice(16, 4), (uint)offset);
+            BitConverter.TryWriteBytes(dst.Slice(20, 4), payloadLen);
+        }
+    }
 
     [System.Runtime.InteropServices.DllImport("libc.so.6", EntryPoint = "link", SetLastError = true)]
     private static extern int HardLink(string existing, string newLink);
@@ -5539,6 +6368,19 @@ public class ProtonRunner
                 runtimeExeNames.Select(Path.GetFileNameWithoutExtension).Where(s => !string.IsNullOrWhiteSpace(s))!,
                 StringComparer.OrdinalIgnoreCase);
 
+            // Track any vkd3d-proton.cache placed beside the game exe (or Unreal -basedir Binaries/Win64) so Clear Cache & Reset remove it cleanly
+            bool hasAntiCheat = Shaderless.Core.Games.RecorderManager.DetectAntiCheat(game) != Shaderless.Engine.AntiCheat.None;
+            if (!hasAntiCheat)
+            {
+                string? gameExeDir = Shaderless.Core.Games.RecorderManager.ExeDir(game);
+                foreach (var workCacheDir in GetGameVkd3dWorkingDirs(game.InstallPath, gameExeDir))
+                {
+                    string exeVkd3d = Path.Combine(workCacheDir, "vkd3d-proton.cache");
+                    if (File.Exists(exeVkd3d) && new FileInfo(exeVkd3d).Length > 0)
+                        installed.Add(exeVkd3d);
+                }
+            }
+
             if (game.Source == GameSource.Steam)
             {
                 if (Directory.Exists(vkd3dCache) && allowedStemsIgnoreCase.Count > 0)
@@ -5783,7 +6625,7 @@ public class ProtonRunner
         return true;
     }
 
-    private static void DeleteVkd3dWriteCompanionsCaseInsensitive(string cachePath)
+    internal static void DeleteVkd3dWriteCompanionsCaseInsensitive(string cachePath)
     {
         try
         {
@@ -5812,10 +6654,8 @@ public class ProtonRunner
     {
         try
         {
-            string compatClient = steamRoot ?? ResolveSteamRoot(game.Id, game.InstallPath, game.PrefixPath);
-            string rawId = game.RawId;
             string targetCachePath = game.Source == GameSource.Steam
-                ? Path.Combine(compatClient, "steamapps", "shadercache", rawId)
+                ? GetSteamShaderCachePath(game.Id, game.InstallPath, game.PrefixPath, steamRootOverride: steamRoot)
                 : GetNonSteamShaderCachePath(game.Id, game.PrefixPath);
 
             // 1. Check non-Steam installed manifest files if present
@@ -5854,6 +6694,272 @@ public class ProtonRunner
         catch (Exception ex)
         {
             return (false, ex.Message);
+        }
+    }
+
+    /// <summary>Terminates any lingering Wine/Proton warmer processes launched out of <paramref name="workDir"/>
+    /// (inside Shaderless's work directory), never touching real running games.</summary>
+    public static void KillWarmerProcessesInWorkDir(string workDir, string procRoot = "/proc")
+    {
+        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(procRoot))
+            return;
+
+        try
+        {
+            string normDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workDir));
+            string normSlash = normDir + "/";
+            string normBackslash = normDir.Replace('/', '\\') + "\\";
+            int selfPid = Environment.ProcessId;
+
+            foreach (var dir in Directory.EnumerateDirectories(procRoot))
+            {
+                string pidStr = Path.GetFileName(dir);
+                if (!int.TryParse(pidStr, out int pid) || pid <= 1 || pid == selfPid)
+                    continue;
+
+                string cmdlineFile = Path.Combine(dir, "cmdline");
+                string raw;
+                try
+                {
+                    if (!File.Exists(cmdlineFile)) continue;
+                    raw = File.ReadAllText(cmdlineFile);
+                }
+                catch { continue; }
+
+                if (string.IsNullOrEmpty(raw))
+                    continue;
+
+                if (raw.Contains(normSlash, StringComparison.OrdinalIgnoreCase) ||
+                    raw.Contains(normBackslash, StringComparison.OrdinalIgnoreCase) ||
+                    raw.Contains(normDir + "\0", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        using var p = Process.GetProcessById(pid);
+                        p.Kill(entireProcessTree: true);
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Sweeps stale temporary compiler artifacts (<c>_warmer_batches/</c>, <c>*.full_bak</c>, <c>*.tmp</c>,
+    /// leftover <c>shaderless_gen.db</c>, rehydrated <c>work/&lt;id&gt;/recording.db</c>, and staged runtime DLLs)
+    /// left behind by an abrupt crash or kill, while preserving <c>work/&lt;id&gt;/plan.bin</c> and <c>games/&lt;id&gt;/recording.db</c>.</summary>
+    public static void CleanupStaleWorkTempFiles(string? dataDir = null)
+    {
+        try
+        {
+            string root = dataDir ?? Shaderless.Core.AppPaths.DataDir;
+            Shaderless.Core.Games.GameDataCleaner.SweepLeakedDevTestArtifacts(root, includeSteamDefault: dataDir == null);
+            string workRoot = Path.Combine(root, "work");
+            if (!Directory.Exists(workRoot))
+                return;
+
+            KillWarmerProcessesInWorkDir(workRoot);
+
+            string[] tempFiles =
+            {
+                "shaderless.db.full_bak",
+                "shaderless_gen.db.full_bak",
+                "shaderless_gen.db",
+                "scskiller_gen.db",
+                "recording.db",
+                "d3d12.dll",
+                "d3d12core.dll",
+                "dxgi.dll",
+                "d3d11.dll"
+            };
+
+            foreach (var gameWorkDir in Directory.EnumerateDirectories(workRoot))
+            {
+                try
+                {
+                    string batchDir = Path.Combine(gameWorkDir, "_warmer_batches");
+                    if (Directory.Exists(batchDir))
+                        Directory.Delete(batchDir, recursive: true);
+                }
+                catch { }
+
+                foreach (var fn in tempFiles)
+                {
+                    try
+                    {
+                        string p = Path.Combine(gameWorkDir, fn);
+                        if (File.Exists(p)) File.Delete(p);
+                    }
+                    catch { }
+                }
+
+                try
+                {
+                    foreach (var tmp in Directory.EnumerateFiles(gameWorkDir, "*.tmp"))
+                        try { File.Delete(tmp); } catch { }
+                    foreach (var bak in Directory.EnumerateFiles(gameWorkDir, "*.full_bak"))
+                        try { File.Delete(bak); } catch { }
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    private static IEnumerable<string> GetGameVkd3dCleanupDirs(GameInfo game)
+    {
+        string? exeDir = Shaderless.Core.Games.RecorderManager.ExeDir(game);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var wd in GetGameVkd3dWorkingDirs(game.InstallPath, exeDir))
+        {
+            if (seen.Add(wd))
+                yield return wd;
+        }
+        if (!string.IsNullOrEmpty(game.InstallPath) && Directory.Exists(game.InstallPath))
+        {
+            string normInstall = Path.TrimEndingDirectorySeparator(Path.GetFullPath(game.InstallPath));
+            if (seen.Add(normInstall))
+                yield return normInstall;
+        }
+    }
+
+    /// <summary>Returns total unique bytes and file count for <c>vkd3d-proton.cache</c> (and <c>.write</c>) files
+    /// placed beside a game's executable, install root, or Unreal <c>-basedir</c> <c>Binaries/Win64</c> folder.</summary>
+    public static (long Bytes, int Files) GetGameWorkingDirVkd3dCacheStats(GameInfo? game)
+    {
+        if (game == null) return (0, 0);
+        try
+        {
+            var files = new List<string>();
+            foreach (var wd in GetGameVkd3dCleanupDirs(game))
+            {
+                string c = Path.Combine(wd, "vkd3d-proton.cache");
+                if (File.Exists(c)) files.Add(c);
+                string cw = c + ".write";
+                if (File.Exists(cw)) files.Add(cw);
+            }
+            return SumUniqueFileBytes(files);
+        }
+        catch { return (0, 0); }
+    }
+
+    /// <summary>Removes <c>vkd3d-proton.cache</c> and <c>vkd3d-proton.cache.write</c> written beside a game's executable,
+    /// install root, or any Unreal <c>-basedir</c> <c>Binaries/Win64</c> folder.</summary>
+    public static void RemoveGameWorkingDirVkd3dCaches(GameInfo? game)
+    {
+        if (game == null) return;
+        try
+        {
+            foreach (var workDir in GetGameVkd3dCleanupDirs(game))
+            {
+                string cacheFile = Path.Combine(workDir, "vkd3d-proton.cache");
+                try { if (File.Exists(cacheFile)) File.Delete(cacheFile); } catch { }
+                DeleteVkd3dWriteCompanionsCaseInsensitive(cacheFile);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Computes the total GPU shader cache bytes on disk across global driver cache, Steam per-game caches,
+    /// and all discovered non-Steam (Heroic/Lutris/Manual) game caches, deduplicated by Linux inode so hard-linked
+    /// <c>shaderless_g&lt;tag&gt;_part*</c> shards are never double-counted.</summary>
+    public static long ComputeTotalGpuCacheBytes(DriverInfo driverInfo, IEnumerable<GameInfo>? discoveredGames)
+    {
+        var allFiles = new List<string>();
+        try
+        {
+            if (driverInfo.Vendor == GpuVendor.Nvidia)
+            {
+                if (!string.IsNullOrEmpty(driverInfo.ShaderCachePath) && Directory.Exists(driverInfo.ShaderCachePath))
+                {
+                    try { allFiles.AddRange(Directory.GetFiles(driverInfo.ShaderCachePath, "*", SearchOption.AllDirectories)); }
+                    catch { }
+                }
+            }
+            else
+            {
+                string home = HomeDir;
+                string xdgCache = Shaderless.Core.AppPaths.GetXdgCacheHome(home);
+                string? envCacheDir = Environment.GetEnvironmentVariable("MESA_SHADER_CACHE_DIR");
+                var mesaDirs = new[]
+                {
+                    driverInfo.ShaderCachePath,
+                    !string.IsNullOrWhiteSpace(envCacheDir) ? Path.Combine(envCacheDir, "mesa_shader_cache_db") : "",
+                    !string.IsNullOrWhiteSpace(envCacheDir) ? Path.Combine(envCacheDir, "mesa_shader_cache_sf") : "",
+                    !string.IsNullOrWhiteSpace(envCacheDir) ? envCacheDir : "",
+                    Path.Combine(xdgCache, "mesa_shader_cache_db"),
+                    Path.Combine(xdgCache, "mesa_shader_cache_sf"),
+                    Path.Combine(xdgCache, "mesa_shader_cache"),
+                    Path.Combine(home, ".cache", "mesa_shader_cache_db"),
+                    Path.Combine(home, ".cache", "mesa_shader_cache_sf"),
+                    Path.Combine(home, ".cache", "mesa_shader_cache")
+                }.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d))
+                 .Select(Shaderless.Core.AppPaths.GetCanonicalPath)
+                 .Distinct(StringComparer.Ordinal);
+
+                foreach (var dir in mesaDirs)
+                {
+                    try { allFiles.AddRange(Directory.GetFiles(dir, "*", SearchOption.AllDirectories)); }
+                    catch { }
+                }
+            }
+
+            foreach (var steamRoot in GetAllSteamShaderCacheRoots())
+            {
+                try
+                {
+                    allFiles.AddRange(Directory.GetFiles(steamRoot, "*", SearchOption.AllDirectories)
+                        .Where(IsCompiledShaderCacheFile));
+                }
+                catch { }
+            }
+
+            if (discoveredGames != null)
+            {
+                var seenDirs = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var g in discoveredGames)
+                {
+                    if (g.Source == GameSource.Steam) continue;
+                    string scPath = GetNonSteamShaderCachePath(g.Id, g.PrefixPath);
+                    if (!string.IsNullOrEmpty(scPath) && Directory.Exists(scPath))
+                    {
+                        string canon = Shaderless.Core.AppPaths.GetCanonicalPath(scPath);
+                        if (seenDirs.Add(canon))
+                        {
+                            try
+                            {
+                                allFiles.AddRange(Directory.GetFiles(scPath, "*", SearchOption.AllDirectories)
+                                    .Where(IsCompiledShaderCacheFile));
+                            }
+                            catch { }
+                        }
+
+                        string manifest = Path.Combine(scPath, InstalledManifest);
+                        if (File.Exists(manifest))
+                        {
+                            try
+                            {
+                                foreach (var line in File.ReadAllLines(manifest))
+                                {
+                                    if (!string.IsNullOrWhiteSpace(line) && File.Exists(line) && IsCompiledShaderCacheFile(line))
+                                        allFiles.Add(line);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+
+            return SumUniqueFileBytes(allFiles).Bytes;
+        }
+        catch
+        {
+            long baseTotal = driverInfo.TotalCacheSizeBytes > 0
+                ? driverInfo.TotalCacheSizeBytes
+                : driverInfo.CacheSizeBytes + driverInfo.SteamShaderCacheSizeBytes;
+            long nonSteam = discoveredGames?.Where(g => g.Source != GameSource.Steam).Sum(g => g.CacheSizeBytes) ?? 0;
+            return baseTotal + nonSteam;
         }
     }
 
@@ -6242,7 +7348,7 @@ public class ProtonRunner
         try
         {
             long len = new FileInfo(tocPath).Length;
-            if (len < 32 || (len - 32) % 24 != 0) return null;
+            if (len < 32) return null;
             byte[] hdr = new byte[32];
             using var fs = new FileStream(tocPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             int read = 0;
@@ -6252,7 +7358,8 @@ public class ProtonRunner
                 if (n <= 0) return null;
                 read += n;
             }
-            return IsNvdcHeader(hdr) ? hdr : null;
+            int stride = GetNvdcTocEntryStride(hdr);
+            return stride > 0 && (len - 32) % stride == 0 ? hdr : null;
         }
         catch
         {
@@ -6262,7 +7369,9 @@ public class ProtonRunner
 
     private static void AddTocKeysToSet(byte[] tocBytes, HashSet<(ulong K0, ulong K1)> keys)
     {
-        for (int pos = 32; pos + 24 <= tocBytes.Length; pos += 24)
+        int stride = GetNvdcTocEntryStride(tocBytes);
+        if (stride == 0) return;
+        for (int pos = 32; pos + stride <= tocBytes.Length; pos += stride)
         {
             ulong k0 = BitConverter.ToUInt64(tocBytes, pos);
             ulong k1 = BitConverter.ToUInt64(tocBytes, pos + 8);
@@ -6385,6 +7494,10 @@ public class ProtonRunner
         if (canonicalHeader == null)
             return;
 
+        int cStride = GetNvdcTocEntryStride(canonicalHeader);
+        if (cStride == 0)
+            cStride = 24;
+
         // Determine whether steamapp_merged_shader_cache is occupied by a non-NVDC file (e.g. synthetic test)
         bool mergedIsNonNvdc = File.Exists(mergedBin) && new FileInfo(mergedBin).Length > 64 && TryReadValidNvdcHeader(mergedToc) == null;
 
@@ -6420,7 +7533,7 @@ public class ProtonRunner
                 if (mDict != 0)
                     targetDictId = mDict;
 
-                if (mLen > maxPartBytes && mTocLen >= 32 + 48)
+                if (mLen > maxPartBytes && mTocLen >= 32 + 2 * cStride)
                 {
                     StageForRepack(mergedBin, mergedToc);
                 }
@@ -6464,7 +7577,7 @@ public class ProtonRunner
                     }
                 }
 
-                if (pLen > maxPartBytes && pTocLen >= 32 + 48)
+                if (pLen > maxPartBytes && pTocLen >= 32 + 2 * cStride)
                 {
                     StageForRepack(p.Bin, p.Toc);
                 }
@@ -6500,11 +7613,11 @@ public class ProtonRunner
                     if (targetDictId == 0 || rDict == 0 || rDict == targetDictId)
                     {
                         byte[] rTocBytes = File.ReadAllBytes(steamRoToc);
-                        int totalRoKeys = (rTocBytes.Length - 32) / 24;
+                        int totalRoKeys = (rTocBytes.Length - 32) / cStride;
                         int overlap = 0;
                         if (existingKeys.Count > 0)
                         {
-                            for (int pos = 32; pos + 24 <= rTocBytes.Length; pos += 24)
+                            for (int pos = 32; pos + cStride <= rTocBytes.Length; pos += cStride)
                             {
                                 ulong k0 = BitConverter.ToUInt64(rTocBytes, pos);
                                 ulong k1 = BitConverter.ToUInt64(rTocBytes, pos + 8);
@@ -6512,7 +7625,7 @@ public class ProtonRunner
                             }
                         }
 
-                        if ((rLen > maxPartBytes && rTocBytes.Length >= 32 + 48) ||
+                        if ((rLen > maxPartBytes && rTocBytes.Length >= 32 + 2 * cStride) ||
                             (existingKeys.Count > 0 && totalRoKeys > 0 && overlap * 2 >= totalRoKeys))
                         {
                             StageForRepack(steamRoBin, steamRoToc);
@@ -6641,7 +7754,7 @@ public class ProtonRunner
             }
         }
 
-        byte[] tocEntryBuf = new byte[24];
+        byte[] tocEntryBuf = new byte[cStride];
         try
         {
             foreach (var (srcBin, srcToc) in sourcesToPack)
@@ -6654,18 +7767,17 @@ public class ProtonRunner
                 if (IsNvdcHeader(srcTocBytes) && srcTocBytes.AsSpan(0, 32).SequenceEqual(canonicalHeader))
                 {
                     using var srcBinStream = new FileStream(srcBin, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    for (int pos = 32; pos + 24 <= srcTocBytes.Length; pos += 24)
+                    for (int pos = 32; pos + cStride <= srcTocBytes.Length; pos += cStride)
                     {
                         ulong k0 = BitConverter.ToUInt64(srcTocBytes, pos);
                         ulong k1 = BitConverter.ToUInt64(srcTocBytes, pos + 8);
                         if (existingKeys.Contains((k0, k1)))
                             continue;
 
-                        uint srcOff = BitConverter.ToUInt32(srcTocBytes, pos + 16);
-                        uint payloadLen = BitConverter.ToUInt32(srcTocBytes, pos + 20);
+                        ReadNvdcTocOffsetAndLength(srcTocBytes, pos, cStride, out long srcOff, out uint payloadLen, out bool validLen);
                         long recordLen = 32L + payloadLen;
 
-                        if (srcOff < 32 || srcOff + recordLen > srcBinLen || recordLen > 64 * 1024 * 1024)
+                        if (!validLen || srcOff < 32 || srcOff + recordLen > srcBinLen || recordLen > 64 * 1024 * 1024)
                             continue;
 
                         byte[] recordBuf = new byte[recordLen];
@@ -6688,14 +7800,12 @@ public class ProtonRunner
 
                         EnsureWritableSlotForRecord(recordLen);
 
-                        uint newOff = (uint)currentDstBinLen;
+                        long newOff = currentDstBinLen;
                         dstBinStream!.Write(recordBuf, 0, recordBuf.Length);
                         currentDstBinLen += recordBuf.Length;
 
-                        Buffer.BlockCopy(srcTocBytes, pos, tocEntryBuf, 0, 16);
-                        BitConverter.TryWriteBytes(tocEntryBuf.AsSpan(16, 4), newOff);
-                        BitConverter.TryWriteBytes(tocEntryBuf.AsSpan(20, 4), payloadLen);
-                        dstTocStream!.Write(tocEntryBuf, 0, 24);
+                        WriteNvdcTocEntry(tocEntryBuf, srcTocBytes.AsSpan(pos, 16), cStride, newOff, payloadLen);
+                        dstTocStream!.Write(tocEntryBuf, 0, cStride);
 
                         existingKeys.Add((k0, k1));
                     }
@@ -6759,26 +7869,27 @@ public class ProtonRunner
 
         var existingKeys = new HashSet<(ulong K0, ulong K1)>();
         AddTocKeysToSet(dstTocBytes, existingKeys);
+        int stride = GetNvdcTocEntryStride(dstTocBytes);
+        if (stride == 0) stride = 24;
 
         using (var srcBinStream = new FileStream(sourceBin, FileMode.Open, FileAccess.Read, FileShare.Read))
         using (var dstBinStream = new FileStream(destBin, FileMode.Append, FileAccess.Write, FileShare.None))
         using (var dstTocStream = new FileStream(destToc, FileMode.Append, FileAccess.Write, FileShare.None))
         {
             long currentDstBinLen = dstBinStream.Length;
-            byte[] tocEntryBuf = new byte[24];
+            byte[] tocEntryBuf = new byte[stride];
 
-            for (int pos = 32; pos + 24 <= srcTocBytes.Length; pos += 24)
+            for (int pos = 32; pos + stride <= srcTocBytes.Length; pos += stride)
             {
                 ulong k0 = BitConverter.ToUInt64(srcTocBytes, pos);
                 ulong k1 = BitConverter.ToUInt64(srcTocBytes, pos + 8);
                 if (existingKeys.Contains((k0, k1)))
                     continue;
 
-                uint srcOff = BitConverter.ToUInt32(srcTocBytes, pos + 16);
-                uint payloadLen = BitConverter.ToUInt32(srcTocBytes, pos + 20);
+                ReadNvdcTocOffsetAndLength(srcTocBytes, pos, stride, out long srcOff, out uint payloadLen, out bool validLen);
                 long recordLen = 32L + payloadLen;
 
-                if (srcOff < 32 || srcOff + recordLen > sourceBinLen || recordLen > 64 * 1024 * 1024)
+                if (!validLen || srcOff < 32 || srcOff + recordLen > sourceBinLen || recordLen > 64 * 1024 * 1024)
                     continue;
                 if (currentDstBinLen + recordLen > DefaultMaxNvidiaPartBytes)
                     break;
@@ -6800,14 +7911,12 @@ public class ProtonRunner
                 if (BitConverter.ToUInt32(recordBuf, 28) != payloadLen)
                     continue;
 
-                uint newOff = (uint)currentDstBinLen;
+                long newOff = currentDstBinLen;
                 dstBinStream.Write(recordBuf, 0, recordBuf.Length);
                 currentDstBinLen += recordBuf.Length;
 
-                Buffer.BlockCopy(srcTocBytes, pos, tocEntryBuf, 0, 16);
-                BitConverter.TryWriteBytes(tocEntryBuf.AsSpan(16, 4), newOff);
-                BitConverter.TryWriteBytes(tocEntryBuf.AsSpan(20, 4), payloadLen);
-                dstTocStream.Write(tocEntryBuf, 0, 24);
+                WriteNvdcTocEntry(tocEntryBuf, srcTocBytes.AsSpan(pos, 16), stride, newOff, payloadLen);
+                dstTocStream.Write(tocEntryBuf, 0, stride);
 
                 existingKeys.Add((k0, k1));
             }
@@ -6883,7 +7992,7 @@ public class ProtonRunner
 
         return
             "import os, sys, struct, glob, shutil\n\n" +
-            $"# shaderless-glcache-merge-v7 max_gb={maxGb}\n" +
+            $"# shaderless-glcache-merge-v9 max_gb={maxGb}\n" +
             $"_MAX_PART_BYTES = {partLimit}\n" +
             "_shader_path = os.environ.get(\"STEAM_COMPAT_SHADER_PATH\", \"\")\n" +
             "_from_steam = bool(_shader_path)\n" +
@@ -6903,8 +8012,16 @@ public class ProtonRunner
             $"    \"MESA_SHADER_CACHE_MAX_SIZE\": \"{mesaMax}\",\n" +
             $"    \"MESA_GLSL_CACHE_MAX_SIZE\": \"{mesaMax}\",\n" +
             "}\n" +
+            "def _nvdc_stride(b):\n" +
+            "    if len(b) < 32 or b[:4] not in (b\"CDVN\", b\"NVDC\"): return 0\n" +
+            "    return 32 if struct.unpack_from(\"<H\", b, 6)[0] >= 4 else 24\n" +
             "def _is_nvdc(b):\n" +
-            "    return len(b) >= 32 and (len(b) - 32) % 24 == 0 and b[:4] in (b\"CDVN\", b\"NVDC\")\n" +
+            "    st = _nvdc_stride(b)\n" +
+            "    return st > 0 and (len(b) - 32) % st == 0\n" +
+            "def _unpack_toc_off_len(b, pos, st):\n" +
+            "    return struct.unpack_from(\"<QQ\", b, pos + 16) if st == 32 else struct.unpack_from(\"<II\", b, pos + 16)\n" +
+            "def _pack_toc_off_len(off, plen, st):\n" +
+            "    return struct.pack(\"<QQ\", off, plen) if st == 32 else struct.pack(\"<II\", off, plen)\n" +
             "def _parse_game_part(name):\n" +
             "    if name.endswith((\".bin\", \".toc\")): name = name[:-4]\n" +
             "    if name.startswith(\"shaderless_part\") and name[15:].isdigit():\n" +
@@ -6924,13 +8041,14 @@ public class ProtonRunner
             "        if not os.path.exists(bp) or not os.path.exists(tp): return 0\n" +
             "        blen = os.path.getsize(bp)\n" +
             "        tlen = os.path.getsize(tp)\n" +
-            "        if blen <= 64 or tlen < 56 or (tlen - 32) % 24 != 0: return 0\n" +
+            "        if blen <= 64 or tlen < 56: return 0\n" +
             "        with open(tp, \"rb\") as f: tb = f.read()\n" +
-            "        if not _is_nvdc(tb): return 0\n" +
+            "        st = _nvdc_stride(tb)\n" +
+            "        if st == 0 or tlen < 32 + st or (tlen - 32) % st != 0: return 0\n" +
             "        with open(bp, \"rb\") as bf:\n" +
-            "            for i in range(32, len(tb), 24):\n" +
+            "            for i in range(32, len(tb), st):\n" +
             "                if tb[i+8:i+16] == b\"_NVDICT_\":\n" +
-            "                    off, plen = struct.unpack_from(\"<II\", tb, i+16)\n" +
+            "                    off, plen = _unpack_toc_off_len(tb, i, st)\n" +
             "                    if off >= 32 and plen >= 8 and off + 40 <= blen:\n" +
             "                        bf.seek(off)\n" +
             "                        pr = bf.read(40)\n" +
@@ -6938,10 +8056,10 @@ public class ProtonRunner
             "                            did = struct.unpack_from(\"<I\", pr, 36)[0]\n" +
             "                            if did: return did\n" +
             "            checked = 0\n" +
-            "            for i in range(32, len(tb), 24):\n" +
+            "            for i in range(32, len(tb), st):\n" +
             "                if checked >= 16: break\n" +
             "                checked += 1\n" +
-            "                off, plen = struct.unpack_from(\"<II\", tb, i+16)\n" +
+            "                off, plen = _unpack_toc_off_len(tb, i, st)\n" +
             "                if off < 32 or plen < 14 or off + 46 > blen: continue\n" +
             "                bf.seek(off)\n" +
             "                pr = bf.read(46)\n" +
@@ -6987,23 +8105,80 @@ public class ProtonRunner
             "    if len(seen_tags) == 1 and gn in (\"ubisoft connect\", \"ubisoft game launcher\", \"uplay\", \"epic games store\", \"ea app\", \"origin\", \"battle.net\"):\n" +
             "        return next(iter(seen_tags))\n" +
             "    return \"\"\n" +
-            "def _newest_leaf_dir(gl_root):\n" +
-            "    if not gl_root or not os.path.isdir(gl_root): return \"\"\n" +
-            "    best_dir = \"\"\n" +
-            "    best_mt = -1.0\n" +
-            "    try:\n" +
-            "        for bp in glob.glob(os.path.join(gl_root, \"**\", \"*.bin\"), recursive=True):\n" +
-            "            try:\n" +
-            "                if os.path.getsize(bp) <= 64 or not os.path.exists(bp[:-4] + \".toc\"): continue\n" +
-            "                mt = os.path.getmtime(bp)\n" +
-            "                if mt > best_mt:\n" +
-            "                    best_mt = mt\n" +
-            "                    best_dir = os.path.dirname(bp)\n" +
-            "            except Exception:\n" +
-            "                pass\n" +
-            "    except Exception:\n" +
-            "        pass\n" +
-            "    return best_dir\n" +
+            "def _collect_active_leaves(active_gl_root, gl_roots, game_tag=\"\"):\n" +
+            "    roots = []\n" +
+            "    if active_gl_root: roots.append(active_gl_root)\n" +
+            "    for r in gl_roots:\n" +
+            "        if r and r not in roots: roots.append(r)\n" +
+            "    raw_leaves = []\n" +
+            "    seen = set()\n" +
+            "    for r in roots:\n" +
+            "        if not os.path.isdir(r): continue\n" +
+            "        by_dir = {}\n" +
+            "        try:\n" +
+            "            for bp in glob.glob(os.path.join(r, \"**\", \"*.bin\"), recursive=True):\n" +
+            "                try:\n" +
+            "                    if os.path.getsize(bp) <= 64 or not os.path.exists(bp[:-4] + \".toc\"): continue\n" +
+            "                    d = os.path.dirname(bp)\n" +
+            "                    mt = os.path.getmtime(bp)\n" +
+            "                    if d not in by_dir or mt > by_dir[d]: by_dir[d] = mt\n" +
+            "                except Exception:\n" +
+            "                    pass\n" +
+            "        except Exception:\n" +
+            "            pass\n" +
+            "        for d, mt in by_dir.items():\n" +
+            "            try: canon = os.path.realpath(d)\n" +
+            "            except Exception: canon = d\n" +
+            "            if canon not in seen:\n" +
+            "                seen.add(canon)\n" +
+            "                raw_leaves.append((d, mt))\n" +
+            "    if not raw_leaves: return []\n" +
+            "    scored = []\n" +
+            "    for d, mt in raw_leaves:\n" +
+            "        gp = {}\n" +
+            "        gb = {}\n" +
+            "        pp = set()\n" +
+            "        pb = 0\n" +
+            "        tot = 0\n" +
+            "        has_pref = False\n" +
+            "        has_sl = False\n" +
+            "        try:\n" +
+            "            mp = os.path.join(d, \"steamapp_merged_shader_cache.bin\")\n" +
+            "            if os.path.exists(mp) and os.path.exists(mp[:-4] + \".toc\"):\n" +
+            "                mlen = os.path.getsize(mp)\n" +
+            "                if mlen > 64:\n" +
+            "                    pb += mlen\n" +
+            "                    tot += mlen\n" +
+            "            for bp in glob.glob(os.path.join(d, \"shaderless_*.bin\")):\n" +
+            "                gtag, pi = _parse_game_part(os.path.basename(bp))\n" +
+            "                if gtag is None or pi <= 0: continue\n" +
+            "                blen = os.path.getsize(bp)\n" +
+            "                if blen <= 64 or not os.path.exists(bp[:-4] + \".toc\"): continue\n" +
+            "                has_sl = True\n" +
+            "                tot += blen\n" +
+            "                if gtag == \"\":\n" +
+            "                    pp.add(pi)\n" +
+            "                    pb += blen\n" +
+            "                else:\n" +
+            "                    if game_tag and gtag == game_tag: has_pref = True\n" +
+            "                    gp.setdefault(gtag, set()).add(pi)\n" +
+            "                    gb[gtag] = gb.get(gtag, 0) + blen\n" +
+            "            sp = os.path.join(d, \"steam_shader_cache.bin\")\n" +
+            "            if os.path.exists(sp) and os.path.exists(sp[:-4] + \".toc\"):\n" +
+            "                slen = os.path.getsize(sp)\n" +
+            "                if slen > 64: tot += slen\n" +
+            "        except Exception:\n" +
+            "            pass\n" +
+            "        tier = 2 if has_pref else (1 if has_sl else 0)\n" +
+            "        scored.append((tier, d, mt, tot, pb, pp, gp, gb))\n" +
+            "    max_tier = max(x[0] for x in scored)\n" +
+            "    tl = [x for x in scored if x[0] == max_tier]\n" +
+            "    max_mt = max(x[2] for x in tl)\n" +
+            "    tl.sort(key=lambda x: (1 if x[2] >= max_mt - 86400.0 else 0, x[3], x[2]), reverse=True)\n" +
+            "    if max_tier >= 1:\n" +
+            "        act = [x for x in tl if x[2] >= max_mt - 86400.0]\n" +
+            "        return act if act else [tl[0]]\n" +
+            "    return [tl[0]]\n" +
             "def _merge_nv_runtime_buckets(gl_root, game_tag=\"\"):\n" +
             "    try:\n" +
             "        if not os.path.isdir(gl_root): return\n" +
@@ -7034,10 +8209,12 @@ public class ProtonRunner
             "                        if os.path.exists(rtoc): os.remove(rtoc)\n" +
             "                except Exception: pass\n" +
             "            hdr = None\n" +
+            "            hdr_st = 24\n" +
             "            for bp, tp, _ in valid_wb:\n" +
             "                with open(tp, \"rb\") as f: h = f.read(32)\n" +
-            "                if len(h) == 32 and h[:4] in (b\"CDVN\", b\"NVDC\") and (os.path.getsize(tp) - 32) % 24 == 0:\n" +
-            "                    hdr = h; break\n" +
+            "                st = _nvdc_stride(h)\n" +
+            "                if st > 0 and (os.path.getsize(tp) - 32) % st == 0:\n" +
+            "                    hdr = h; hdr_st = st; break\n" +
             "            if hdr is None: continue\n" +
             "            game_tocs = sorted(\n" +
             "                [p for p in glob.glob(os.path.join(bdir, f\"shaderless_g{game_tag}_part*.toc\")) if _parse_game_part(os.path.basename(p))[0] == game_tag],\n" +
@@ -7066,14 +8243,14 @@ public class ProtonRunner
             "                                        if os.path.exists(p): os.remove(p)\n" +
             "                                    except Exception: pass\n" +
             "                                continue\n" +
-            "                        keys.update(dt[i:i+16] for i in range(32, len(dt), 24))\n" +
+            "                        keys.update(dt[i:i+16] for i in range(32, len(dt), hdr_st))\n" +
             "            if not use_game_slots and os.path.exists(rtoc) and os.path.exists(rbin) and os.path.getsize(rbin) > 64:\n" +
             "                with open(rtoc, \"rb\") as f: rdt = f.read()\n" +
             "                if _is_nvdc(rdt) and rdt[:32] == hdr:\n" +
             "                    rdid = _get_nv_dict_id(rbin, rtoc)\n" +
             "                    if target_dict == 0 and rdid: target_dict = rdid\n" +
             "                    if target_dict == 0 or rdid == 0 or rdid == target_dict:\n" +
-            "                        keys.update(rdt[i:i+16] for i in range(32, len(rdt), 24))\n" +
+            "                        keys.update(rdt[i:i+16] for i in range(32, len(rdt), hdr_st))\n" +
             "            compat_wb = []\n" +
             "            for bp, tp, blen in valid_wb:\n" +
             "                wdid = _get_nv_dict_id(bp, tp)\n" +
@@ -7096,7 +8273,7 @@ public class ProtonRunner
             "                shutil.move(bp0, s0_bin)\n" +
             "                shutil.move(tp0, s0_toc)\n" +
             "                with open(s0_toc, \"rb\") as f: dt = f.read()\n" +
-            "                if _is_nvdc(dt): keys.update(dt[i:i+16] for i in range(32, len(dt), 24))\n" +
+            "                if _is_nvdc(dt): keys.update(dt[i:i+16] for i in range(32, len(dt), hdr_st))\n" +
             "            slot = 0\n" +
             "            db = dt = None\n" +
             "            dpos = 0\n" +
@@ -7143,10 +8320,10 @@ public class ProtonRunner
             "                    with open(tp, \"rb\") as f: stoc = f.read()\n" +
             "                    if _is_nvdc(stoc) and stoc[:32] == hdr:\n" +
             "                        with open(bp, \"rb\") as sb:\n" +
-            "                            for i in range(32, len(stoc), 24):\n" +
+            "                            for i in range(32, len(stoc), hdr_st):\n" +
             "                                k = stoc[i:i+16]\n" +
             "                                if k in keys: continue\n" +
-            "                                off, plen = struct.unpack_from(\"<II\", stoc, i+16)\n" +
+            "                                off, plen = _unpack_toc_off_len(stoc, i, hdr_st)\n" +
             "                                rlen_rec = 32 + plen\n" +
             "                                if off < 32 or off + rlen_rec > blen or rlen_rec > 67108864: continue\n" +
             "                                sb.seek(off)\n" +
@@ -7154,7 +8331,7 @@ public class ProtonRunner
             "                                if len(rec) == rlen_rec and rec[:4] == b\"\\x9d\\xa1\\x46\\x98\" and struct.unpack_from(\"<I\", rec, 28)[0] == plen:\n" +
             "                                    _ensure_slot(rlen_rec)\n" +
             "                                    db.write(rec)\n" +
-            "                                    dt.write(k + struct.pack(\"<II\", dpos, plen))\n" +
+            "                                    dt.write(k + _pack_toc_off_len(dpos, plen, hdr_st))\n" +
             "                                    dpos += rlen_rec\n" +
             "                                    keys.add(k)\n" +
             "                    os.remove(bp)\n" +
@@ -7171,34 +8348,18 @@ public class ProtonRunner
             "        if tok in (\"steamapp_merged_shader_cache\", \"steam_shader_cache\"): continue\n" +
             "        if _parse_game_part(tok)[0] is not None: continue\n" +
             "        extra.append(tok)\n" +
-            "    leaf_dir = _newest_leaf_dir(active_gl_root)\n" +
-            "    if not leaf_dir:\n" +
-            "        for r in gl_roots:\n" +
-            "            leaf_dir = _newest_leaf_dir(r)\n" +
-            "            if leaf_dir: break\n" +
+            "    active_leaves = _collect_active_leaves(active_gl_root, gl_roots, game_tag)\n" +
             "    game_parts = {}\n" +
             "    game_bytes = {}\n" +
             "    plain_parts = set()\n" +
             "    plain_bytes = 0\n" +
-            "    if leaf_dir and os.path.isdir(leaf_dir):\n" +
-            "        try:\n" +
-            "            mp = os.path.join(leaf_dir, \"steamapp_merged_shader_cache.bin\")\n" +
-            "            if os.path.exists(mp) and os.path.exists(mp[:-4] + \".toc\"):\n" +
-            "                mlen = os.path.getsize(mp)\n" +
-            "                if mlen > 64: plain_bytes += mlen\n" +
-            "            for bp in glob.glob(os.path.join(leaf_dir, \"shaderless_*.bin\")):\n" +
-            "                gtag, pi = _parse_game_part(os.path.basename(bp))\n" +
-            "                if gtag is None or pi <= 0: continue\n" +
-            "                blen = os.path.getsize(bp)\n" +
-            "                if blen <= 64 or not os.path.exists(bp[:-4] + \".toc\"): continue\n" +
-            "                if gtag == \"\":\n" +
-            "                    plain_parts.add(pi)\n" +
-            "                    plain_bytes += blen\n" +
-            "                else:\n" +
-            "                    game_parts.setdefault(gtag, set()).add(pi)\n" +
-            "                    game_bytes[gtag] = game_bytes.get(gtag, 0) + blen\n" +
-            "        except Exception:\n" +
-            "            pass\n" +
+            "    for _, _, _, _, pb, pp, gp, gb in active_leaves:\n" +
+            "        plain_bytes += pb\n" +
+            "        plain_parts.update(pp)\n" +
+            "        for k, v in gp.items():\n" +
+            "            game_parts.setdefault(k, set()).update(v)\n" +
+            "        for k, v in gb.items():\n" +
+            "            game_bytes[k] = game_bytes.get(k, 0) + v\n" +
             "    cands = []\n" +
             "    if game_tag and game_tag in game_parts:\n" +
             "        for pi in sorted(game_parts[game_tag]):\n" +
@@ -7216,20 +8377,27 @@ public class ProtonRunner
             "    cands.append(\"steam_shader_cache\")\n" +
             "    names = []\n" +
             "    seen = set()\n" +
-            "    active_dict = 0\n" +
+            "    leaf_dicts = [0] * len(active_leaves)\n" +
             "    for c in cands:\n" +
             "        if not c or c in seen: continue\n" +
             "        seen.add(c)\n" +
-            "        if leaf_dir:\n" +
-            "            bp = os.path.join(leaf_dir, c + \".bin\")\n" +
-            "            tp = os.path.join(leaf_dir, c + \".toc\")\n" +
+            "        conflict = False\n" +
+            "        cand_dicts = [0] * len(active_leaves)\n" +
+            "        for idx, leaf_info in enumerate(active_leaves):\n" +
+            "            ldir = leaf_info[1]\n" +
+            "            bp = os.path.join(ldir, c + \".bin\")\n" +
+            "            tp = os.path.join(ldir, c + \".toc\")\n" +
             "            if os.path.exists(bp) and os.path.exists(tp) and os.path.getsize(bp) > 64:\n" +
             "                did = _get_nv_dict_id(bp, tp)\n" +
             "                if did:\n" +
-            "                    if active_dict == 0:\n" +
-            "                        active_dict = did\n" +
-            "                    elif did != active_dict:\n" +
-            "                        continue\n" +
+            "                    if leaf_dicts[idx] and did != leaf_dicts[idx]:\n" +
+            "                        conflict = True\n" +
+            "                        break\n" +
+            "                    cand_dicts[idx] = did\n" +
+            "        if conflict: continue\n" +
+            "        for idx, did in enumerate(cand_dicts):\n" +
+            "            if did and leaf_dicts[idx] == 0:\n" +
+            "                leaf_dicts[idx] = did\n" +
             "        names.append(c)\n" +
             "    return \";\".join(names)\n" +
             "_env_gl_base = os.environ.get(\"__GL_SHADER_DISK_CACHE_PATH\", \"\")\n" +
@@ -7288,7 +8456,7 @@ public class ProtonRunner
     internal static void EnsureProtonLocalShaderCacheSetting(string compatData, string? protonPath = null, AppSettings? settings = null)
     {
         var effectiveSettings = settings ?? Shaderless.Core.SettingsManager.Load();
-        string versionTag = $"shaderless-glcache-merge-v7 max_gb={effectiveSettings.EffectiveMaxCacheSizeGb}";
+        string versionTag = $"shaderless-glcache-merge-v9 max_gb={effectiveSettings.EffectiveMaxCacheSizeGb}";
         string settingsContent = BuildProtonUserSettingsScript(effectiveSettings);
 
         var targetDirs = new List<string>();

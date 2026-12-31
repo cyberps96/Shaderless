@@ -10,18 +10,14 @@ public class NvidiaBackend : IDriverBackend
     public async Task<DriverInfo> GetDriverInfoAsync(CancellationToken cancellationToken = default)
     {
         string deviceName = "NVIDIA GeForce GPU";
-        string driverVersion = "Unknown";
+        var nvProbe = DriverFingerprint.ProbeNvidiaVersions();
+        string driverVersion = nvProbe.EffectiveVersion ?? "Unknown";
+        bool rebootRequired = nvProbe.RebootRequired;
+        string? rebootReason = nvProbe.RebootReason;
 
-        // Fast kernel /proc + /sys read (0.02 ms, avoids waking idle GPUs or spawning nvidia-smi repeatedly)
+        // Fast kernel /proc read for GPU model (0.02 ms, avoids waking idle GPUs or spawning nvidia-smi repeatedly)
         try
         {
-            if (File.Exists("/sys/module/nvidia/version"))
-            {
-                string ver = File.ReadAllText("/sys/module/nvidia/version").Trim();
-                if (!string.IsNullOrWhiteSpace(ver))
-                    driverVersion = ver;
-            }
-
             if (Directory.Exists("/proc/driver/nvidia/gpus"))
             {
                 foreach (var gpuDir in Directory.EnumerateDirectories("/proc/driver/nvidia/gpus"))
@@ -58,19 +54,34 @@ public class NvidiaBackend : IDriverBackend
                         FileName = "nvidia-smi",
                         Arguments = "--query-gpu=gpu_name,driver_version --format=csv,noheader",
                         RedirectStandardOutput = true,
+                        RedirectStandardError = true,
                         UseShellExecute = false,
                         CreateNoWindow = true
                     }
                 };
                 proc.Start();
-                var output = await proc.StandardOutput.ReadToEndAsync(cancellationToken);
+                var outputTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+                var errTask = proc.StandardError.ReadToEndAsync(cancellationToken);
                 await proc.WaitForExitAsync(cancellationToken);
+                string output = await outputTask;
+                string stderr = await errTask;
 
-                var parts = output.Trim().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                if (parts.Length >= 2)
+                if (DriverFingerprint.ContainsNvmlVersionMismatch(output) ||
+                    DriverFingerprint.ContainsNvmlVersionMismatch(stderr))
                 {
-                    deviceName = parts[0];
-                    driverVersion = parts[1];
+                    rebootRequired = true;
+                    rebootReason ??= "NVIDIA driver updated on disk (NVML driver/library mismatch) — reboot Linux before compiling shaders.";
+                }
+                else
+                {
+                    var parts = output.Trim().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (parts.Length >= 2)
+                    {
+                        if (deviceName == "NVIDIA GeForce GPU" && !string.IsNullOrWhiteSpace(parts[0]))
+                            deviceName = parts[0];
+                        if (driverVersion == "Unknown" && !string.IsNullOrWhiteSpace(parts[1]))
+                            driverVersion = parts[1];
+                    }
                 }
             }
             catch { }
@@ -137,11 +148,18 @@ public class NvidiaBackend : IDriverBackend
         var status = DriverCacheStatus.Healthy;
         string? message = null;
 
-        if (totalFiles == 0)
+        if (rebootRequired)
+        {
+            status = DriverCacheStatus.RebootRequired;
+            message = rebootReason;
+        }
+        else if (totalFiles == 0)
         {
             status = DriverCacheStatus.InvalidatedByUpdate;
             message = "Cache is currently empty or recently cleared after a driver update.";
         }
+
+        string fingerprint = DriverFingerprint.BuildStamp(driverVersion, deviceName);
 
         return new DriverInfo(
             Vendor: GpuVendor.Nvidia,
@@ -155,16 +173,21 @@ public class NvidiaBackend : IDriverBackend
             SteamShaderCacheFilesCount: steamFiles,
             TotalCacheSizeBytes: totalSize,
             Status: status,
-            StatusMessage: message
+            StatusMessage: message,
+            DriverFingerprint: fingerprint,
+            RebootRequired: rebootRequired,
+            RebootReason: rebootReason,
+            KernelDriverVersion: nvProbe.KernelVersion,
+            UserspaceDriverVersion: nvProbe.UserspaceVersion
         );
     }
 
-    public async Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null)
+    public async Task<(long Bytes, int Files, string Path)> GetGameCacheStatsAsync(string gameId, GameSource source, string? prefixPath = null, string? installPath = null)
     {
         return await Task.Run(() =>
         {
             string targetPath = source == GameSource.Steam
-                ? ProtonRunner.GetSteamShaderCachePath(gameId, null, prefixPath)
+                ? ProtonRunner.GetSteamShaderCachePath(gameId, installPath, prefixPath)
                 : ProtonRunner.GetNonSteamShaderCachePath(gameId, prefixPath);
 
             if (Directory.Exists(targetPath))
@@ -205,20 +228,24 @@ public class NvidiaBackend : IDriverBackend
         }
     }
 
-    public async Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default)
+    public async Task ClearGameCacheAsync(string gameId, GameSource source, string? prefixPath = null, CancellationToken cancellationToken = default, string? installPath = null)
     {
         await Task.Run(() =>
         {
             if (source == GameSource.Steam)
             {
-                string targetPath = ProtonRunner.GetSteamShaderCachePath(gameId, null, prefixPath);
+                string targetPath = ProtonRunner.GetSteamShaderCachePath(gameId, installPath, prefixPath);
                 if (!string.IsNullOrEmpty(targetPath) && Directory.Exists(targetPath))
                 {
                     string manifest = Path.Combine(targetPath, "installed-files.txt");
                     if (File.Exists(manifest))
                     {
                         foreach (var p in File.ReadAllLines(manifest).Where(l => l.Length > 0))
-                            try { File.Delete(p); } catch { }
+                        {
+                            try { if (File.Exists(p)) File.Delete(p); } catch { }
+                            if (p.EndsWith(".cache", StringComparison.OrdinalIgnoreCase))
+                                ProtonRunner.DeleteVkd3dWriteCompanionsCaseInsensitive(p);
+                        }
                     }
                     foreach (var subDir in Directory.GetDirectories(targetPath))
                     {
@@ -247,6 +274,8 @@ public class NvidiaBackend : IDriverBackend
                 }
             }
             Shaderless.Core.Games.RecorderManager.ClearWarmedKeys(gameId);
+            Shaderless.Core.Games.RecorderManager.SaveCompileNote(gameId, null);
+            new Shaderless.Core.Games.GameManager().RemoveGameState(gameId);
         }, cancellationToken);
     }
 
@@ -263,9 +292,25 @@ public class NvidiaBackend : IDriverBackend
                 var dirs = Directory.GetDirectories(steamShaderCache);
                 foreach (var dir in dirs)
                 {
-                    try { Directory.Delete(dir, true); } catch { }
+                    try
+                    {
+                        string manifest = Path.Combine(dir, "installed-files.txt");
+                        if (File.Exists(manifest))
+                        {
+                            foreach (var p in File.ReadAllLines(manifest).Where(l => l.Length > 0))
+                            {
+                                try { if (File.Exists(p)) File.Delete(p); } catch { }
+                                if (p.EndsWith(".cache", StringComparison.OrdinalIgnoreCase))
+                                    ProtonRunner.DeleteVkd3dWriteCompanionsCaseInsensitive(p);
+                            }
+                        }
+                        Directory.Delete(dir, true);
+                    }
+                    catch { }
                 }
             }
+            Shaderless.Core.Games.RecorderManager.ClearAllCompileMetadataKeepRecordings();
+            new Shaderless.Core.Games.GameManager().ClearAllGameStates();
         }, cancellationToken);
     }
 

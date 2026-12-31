@@ -13,8 +13,11 @@ Shaderless's own licence: GPL-3.0-or-later (`LICENSE`), with an inherited sectio
 | Microsoft.Data.Sqlite (+ Core) | 10.0.12 | MIT | © Microsoft Corporation | https://github.com/dotnet/efcore | [L1](#l1) |
 | System.IO.Hashing | 10.0.8 | MIT | © Microsoft Corporation | https://github.com/dotnet/runtime | [L1](#l1) |
 | System.Numerics.Tensors | 10.0.10 | MIT | © Microsoft Corporation | https://github.com/dotnet/runtime | [L1](#l1) |
-| Photino.NET | 4.0.16 | Apache-2.0 | Copyright (C) 2025 TryPhotino | https://github.com/tryphotino/photino.NET | [L4](#l4) |
-| Photino.Native | 4.0.22 | Apache-2.0 | Copyright (C) 2025 TryPhotino | https://github.com/tryphotino/photino.Native | [L4](#l4) |
+| Avalonia (+ Desktop, Themes.Fluent, Fonts.Inter, FreeDesktop, HarfBuzz, Skia, X11, Remote.Protocol) | 12.1.2 | MIT | Copyright (c) AvaloniaUI OÜ All Rights Reserved | https://github.com/AvaloniaUI/Avalonia | [L29](#l29) |
+| MicroCom.Runtime | 0.11.6 | MIT | Copyright (c) 2021 Nikita Tsukanov | https://github.com/kekekeks/MicroCom | [L30](#l30) |
+| Tmds.DBus.Protocol | 0.94.1 | MIT | Copyright (c) 2016 Tom Deseyn | https://github.com/tmds/Tmds.DBus | [L31](#l31) |
+| SkiaSharp (+ NativeAssets.Linux) | 3.119.4 | MIT | Copyright (c) 2015-2016 Xamarin, Inc.; Copyright (c) 2017 Microsoft Corporation. | https://github.com/mono/SkiaSharp | [L32](#l32) |
+| HarfBuzzSharp (+ NativeAssets.Linux) | 8.3.1.3 | MIT | Copyright (c) 2015-2016 Xamarin, Inc.; Copyright (c) 2017 Microsoft Corporation. | https://github.com/mono/SkiaSharp | [L32](#l32) |
 | SQLitePCLRaw (bundle_e_sqlite3, core, lib.e_sqlite3, provider.e_sqlite3) | 2.1.12 | Apache-2.0 | Copyright 2014-2024 SourceGear, LLC | https://github.com/ericsink/SQLitePCL.raw | [L4](#l4) |
 | CUE4Parse | 1.2.2.202609 | Apache-2.0 | Copyright (c) 2026 FabianFG | https://github.com/FabianFG/CUE4Parse | [L4](#l4) |
 | Blake3.NET | 3.0.2 | BSD-2-Clause | Copyright (c) 2020, Alexandre Mutel | https://github.com/xoofx/Blake3.NET | [L5](#l5) |
@@ -47,13 +50,13 @@ Shaderless's own licence: GPL-3.0-or-later (`LICENSE`), with an inherited sectio
 ### Notes
 
 - **.NET runtime & CommunityToolkit.HighPerformance**: Upstream third-party notices are maintained at https://github.com/dotnet/runtime/blob/main/THIRD-PARTY-NOTICES.TXT and https://github.com/CommunityToolkit/dotnet/blob/main/ThirdPartyNotices.txt.
-- **Photino.NET & Photino.Native**: Provides the Linux desktop WebView shell (`Shaderless.App`). On Linux, `Photino.Native` dynamically loads GTK 3 and WebKitGTK (`libwebkit2gtk-4.1`) from the user's host system (not bundled by Shaderless).
+- **Avalonia, SkiaSharp & HarfBuzzSharp**: Provides the native Linux desktop UI (`Shaderless.App`). `Avalonia.Fonts.Inter` bundles the Inter typeface under the SIL Open Font License 1.1 (https://rsms.me/inter/). `SkiaSharp.NativeAssets.Linux` embeds Skia (BSD-3-Clause, https://skia.org) and `HarfBuzzSharp.NativeAssets.Linux` embeds HarfBuzz (Old-MIT, https://harfbuzz.github.io); upstream third-party notices are maintained at https://github.com/mono/SkiaSharp/blob/main/ThirdPartyNotices.txt.
 - **SQLitePCLRaw**: `SQLitePCLRaw.lib.e_sqlite3` embeds SQLite (`libe_sqlite3.so`), which is dedicated to the Public Domain (https://www.sqlite.org/copyright.html). Used to read Lutris game library metadata (`pga.db`).
-- **Codec wrappers (`Oodle.NET`, `OodleSharp`, `Zlib-ng.NET`)**: Transitive managed NuGet dependencies of `CUE4Parse`. Shaderless does **not** bundle or download `oodle-data-shared.dll`, `zlib-ng2.dll`, `amd_ags_x64.dll`, `Windows App SDK`, `WebView2`, or `Velopack` (`Codecs.Load()` is a no-op on Linux).
+- **Codec wrappers (`Oodle.NET`, `OodleSharp`, `Zlib-ng.NET`) & native Linux codecs**: Transitive managed NuGet dependencies of `CUE4Parse`. Shaderless does **not** bundle native codec binaries in its release archive and never loads binaries from game installation folders; it also does not ship or download `amd_ags_x64.dll`, `Windows App SDK`, `WebView2`, or `Velopack`. On Linux x64, `NativeCodecs` uses system `libz-ng.so.2` when present (or downloads SHA-256-pinned `libz-ng.so` from `NotOfficer/Zlib-ng.NET`, zlib license) and downloads SHA-256-pinned open-source `liboodle-data-shared.so` from `WorkingRobot/OodleUE` into `~/.local/share/shaderless/codecs/` on demand (falling back to managed decoders when offline or on CPUs without AVX2+BMI2).
 - **NSec.Cryptography**: Transitive dependency of `Shaderless.Engine`. Its NOTICE lists libsodium (ISC) and RFC 6234 sample code (Simplified BSD).
 - **Game archive formats** (knowledge only, no code, keys or other data copied): the FromSoftware readers follow the layouts SoulsFormats (github.com/soulsmods/SoulsFormatsNEXT) and UXM Selective Unpack (github.com/Nordgaren/UXM-Selective-Unpack) document, and use the shader file names in UXM's archive dictionaries. The RE Engine package reader follows ree-pak-rs (github.com/eigeen/ree-pak-rs) and REE.PAK.Tool. No game key is embedded or shipped. Archive keys come from the user's install or the user, and stay on that PC. Where an install doesn't carry them in the clear (Dark Souls III's archive keys, PRAGMATA's table-key modulus), the engine downloads them from those projects' public sources, pinned to a commit (UXM's `UXM/ArchiveKeys.cs`, ree-pak-rs's `ree-pak-core/src/pak/cipher/pak.rs`), and keeps only what opens the user's own archives.
-- **Build-time only, not shipped**: `MemoryPack.Generator` (source generator, MIT), `NETStandard.Library` / `Microsoft.NETCore.Platforms` (metapackages), and the test-only `MSTest` package (with its dependencies) in `Shaderless.Tests`.
-- **Native Proton helpers** (`d3d12.dll`, `shaderless_warm.exe`): adapted from SCSKiller's proxy/warmer code under GPL-3.0-or-later and cross-compiled with MinGW-w64 (`x86_64-w64-mingw32-g++ -static -static-libgcc -static-libstdc++`), statically linking `mingw-w64` CRT / `winpthreads` (ZPL-2.1, MIT, BSD-3-Clause, Public Domain) and GCC runtime libraries (`libgcc`, `libstdc++`, GPL-3.0-or-later with GCC Runtime Library Exception 3.1).
+- **Build-time only, not shipped**: `Avalonia.BuildServices` (MIT), `MemoryPack.Generator` (source generator, MIT), `NETStandard.Library` / `Microsoft.NETCore.Platforms` (metapackages), and the test-only `MSTest` package (with its dependencies) in `Shaderless.Tests`.
+- **Native Proton helpers** (`d3d12.dll`, `dxgi.dll`, `shaderless_warm.exe`): adapted from SCSKiller's proxy/warmer code under GPL-3.0-or-later and cross-compiled with MinGW-w64 (`x86_64-w64-mingw32-g++ -static -static-libgcc -static-libstdc++`), statically linking `mingw-w64` CRT / `winpthreads` (ZPL-2.1, MIT, BSD-3-Clause, Public Domain) and GCC runtime libraries (`libgcc`, `libstdc++`, GPL-3.0-or-later with GCC Runtime Library Exception 3.1).
 - **known-stutter.json**: facts about games with the source of each (a link or a dated citation). No third-party text is copied.
 
 ## Licence texts
@@ -90,7 +93,7 @@ SOFTWARE.
 
 ### L4
 
-Used by: Photino.NET, Photino.Native, SQLitePCLRaw (bundle_e_sqlite3, core, lib.e_sqlite3, provider.e_sqlite3), CUE4Parse
+Used by: SQLitePCLRaw (bundle_e_sqlite3, core, lib.e_sqlite3, provider.e_sqlite3), CUE4Parse
 
 ```text
                                  Apache License
@@ -1235,6 +1238,119 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+### L29
+
+Used by: Avalonia (+ Desktop, Themes.Fluent, Fonts.Inter, FreeDesktop, HarfBuzz, Skia, X11, Remote.Protocol)
+
+```text
+The MIT License (MIT)
+
+Copyright (c) AvaloniaUI OÜ All Rights Reserved
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### L30
+
+Used by: MicroCom.Runtime
+
+```text
+MIT License
+
+Copyright (c) 2021 Nikita Tsukanov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### L31
+
+Used by: Tmds.DBus.Protocol
+
+```text
+MIT License
+
+Copyright (c) 2016 Tom Deseyn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### L32
+
+Used by: SkiaSharp (+ NativeAssets.Linux), HarfBuzzSharp (+ NativeAssets.Linux)
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015-2016 Xamarin, Inc.
+Copyright (c) 2017 Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ## Trademarks

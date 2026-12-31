@@ -40,7 +40,11 @@ class Program
         {
             return ShowCrashLog();
         }
-        if (command is "compile" or "compile-all" or "play" or "launch")
+        if (command is "status" or "driver" or "list" or "scan" or "games" or "compile" or "compile-all" or "compile-stale" or "cleanup" or "clean-uninstalled" or "reset")
+        {
+            try { ProtonRunner.CleanupStaleWorkTempFiles(); } catch { }
+        }
+        if (command is "compile" or "compile-all" or "compile-stale" or "play" or "launch")
         {
             try { ProtonRunner.RefreshInstalledProtonShaderCacheSettings(); } catch { }
         }
@@ -52,7 +56,7 @@ class Program
         {
             case "status":
             case "driver":
-                return await ShowDriverStatusAsync(driverBackend);
+                return await ShowDriverStatusAsync(driverBackend, gameManager);
 
             case "list":
             case "scan":
@@ -68,6 +72,12 @@ class Program
 
             case "compile":
             {
+                if (args.Skip(1).Any(a => a.Equals("--all-stale", StringComparison.OrdinalIgnoreCase) ||
+                                          a.Equals("--stale", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return await CompileAllGamesAsync(gameManager, driverBackend, staleOnly: true);
+                }
+
                 bool recordedOnly = args.Skip(1).Any(a =>
                     a.Equals("--recorded-only", StringComparison.OrdinalIgnoreCase) ||
                     a.Equals("-r", StringComparison.OrdinalIgnoreCase));
@@ -79,6 +89,7 @@ class Program
                 {
                     Console.ForegroundColor = ConsoleColor.Yellow;
                     Console.WriteLine("Usage: ./run-cli.sh compile <game-id-or-name> [--recorded-only]");
+                    Console.WriteLine("   or: ./run-cli.sh compile --all-stale");
                     Console.ResetColor();
                     return 1;
                 }
@@ -107,7 +118,10 @@ class Program
                 return await RecordGameAsync(gameManager, driverBackend, args.Skip(1).ToArray());
 
             case "compile-all":
-                return await CompileAllGamesAsync(gameManager, driverBackend);
+                return await CompileAllGamesAsync(gameManager, driverBackend, staleOnly: false);
+
+            case "compile-stale":
+                return await CompileAllGamesAsync(gameManager, driverBackend, staleOnly: true);
 
             case "clear":
             case "clear-game":
@@ -119,21 +133,44 @@ class Program
                     Console.ResetColor();
                     return 1;
                 }
-                return await ClearGameCacheAsync(gameManager, driverBackend, args[1]);
+                return await ClearGameCacheAsync(gameManager, driverBackend, string.Join(' ', args.Skip(1)));
 
             case "clear-all":
-                return await ClearAllCachesAsync(driverBackend);
+                return await ClearAllCachesAsync(gameManager, driverBackend);
 
             case "clear-cache":
                 if (args.Length > 1)
                 {
                     if (args[1].Equals("--all", StringComparison.OrdinalIgnoreCase) || args[1].Equals("-a", StringComparison.OrdinalIgnoreCase) || args[1].Equals("all", StringComparison.OrdinalIgnoreCase))
                     {
-                        return await ClearAllCachesAsync(driverBackend);
+                        return await ClearAllCachesAsync(gameManager, driverBackend);
                     }
-                    return await ClearGameCacheAsync(gameManager, driverBackend, args[1]);
+                    return await ClearGameCacheAsync(gameManager, driverBackend, string.Join(' ', args.Skip(1)));
                 }
                 return await ClearCacheInteractiveAsync(gameManager, driverBackend);
+
+            case "reset":
+            {
+                bool autoYes = args.Skip(1).Any(a =>
+                    a.Equals("--yes", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("-y", StringComparison.OrdinalIgnoreCase));
+                var queryParts = args.Skip(1)
+                    .Where(a => !a.Equals("--yes", StringComparison.OrdinalIgnoreCase) &&
+                                !a.Equals("-y", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (queryParts.Length == 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine("Usage: ./run-cli.sh reset <game-id-or-name> [--yes]");
+                    Console.ResetColor();
+                    return 1;
+                }
+                return await ResetGameCommandAsync(gameManager, driverBackend, string.Join(' ', queryParts), autoYes);
+            }
+
+            case "cleanup":
+            case "clean-uninstalled":
+                return await CleanupUninstalledCommandAsync(gameManager, driverBackend, args.Skip(1).ToArray());
 
             case "help":
             default:
@@ -165,9 +202,12 @@ class Program
         Console.WriteLine("  ./run-cli.sh play <id|name>      Launch a game directly via Steam, Heroic, Lutris, or Proton");
         Console.WriteLine("  ./run-cli.sh record <id|name> [on|off] Enable or disable PSO recorder for a DX12 game");
         Console.WriteLine("  ./run-cli.sh compile <id|name> [--recorded-only] Pre-compile shaders (or only recorded pipelines)");
-        Console.WriteLine("  ./run-cli.sh compile-all         Pre-compile shaders for all uncompiled games");
-        Console.WriteLine("  ./run-cli.sh clear <id|name>     Purge shader cache for a specific game (e.g. cyberpunk)");
-        Console.WriteLine("  ./run-cli.sh clear-all           Purge ALL GPU driver and game shader caches");
+        Console.WriteLine("  ./run-cli.sh compile --all-stale Re-compile all stale games (e.g. after a GPU driver update)");
+        Console.WriteLine("  ./run-cli.sh compile-all         Pre-compile shaders for all uncompiled & stale games");
+        Console.WriteLine("  ./run-cli.sh clear <id|name>     Delete compiled shader cache for a game (keeps recording)");
+        Console.WriteLine("  ./run-cli.sh reset <id|name> [--yes] Clean start: delete cache, recording, work plan & notes (keeps Recorder armed/off)");
+        Console.WriteLine("  ./run-cli.sh cleanup [--dry-run] [--yes] [--include-compatdata] Clean shader cache & Shaderless leftovers from uninstalled games");
+        Console.WriteLine("  ./run-cli.sh clear-all           Purge ALL GPU driver and game shader caches (keeps recordings)");
         Console.WriteLine("  ./run-cli.sh clear-cache         Interactive cache clearing menu");
         Console.WriteLine();
     }
@@ -220,10 +260,14 @@ class Program
         return 0;
     }
 
-    static async Task<int> ShowDriverStatusAsync(IDriverBackend backend)
+    static async Task<int> ShowDriverStatusAsync(IDriverBackend backend, GameManager manager)
     {
         Console.WriteLine("Detecting GPU and driver caching configuration...\n");
         var info = await backend.GetDriverInfoAsync();
+        var games = await manager.ScanAllGamesAsync(backend, preloadedDriverInfo: info);
+        long dedupTotalBytes = ProtonRunner.ComputeTotalGpuCacheBytes(info, games);
+        long nonSteamCacheBytes = games.Where(g => g.Source != GameSource.Steam).Sum(g => g.CacheSizeBytes);
+        var orphanPlan = await GameDataCleaner.ScanOrphanedGamesAsync(games, includeCompatData: false);
 
         Console.WriteLine($"GPU Device:           {info.DeviceName}");
         Console.WriteLine($"Driver Stack:         {info.DriverName} (v{info.DriverVersion})");
@@ -234,15 +278,34 @@ class Program
         {
             Console.WriteLine($"Steam Shader Caches:  {info.SteamShaderCacheFilesCount:N0} entries ({FormatBytes(info.SteamShaderCacheSizeBytes)})");
         }
+        if (nonSteamCacheBytes > 0)
+        {
+            Console.WriteLine($"Non-Steam Caches:     {FormatBytes(nonSteamCacheBytes)}");
+        }
         Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine($"Total Cache on Disk:  {FormatBytes(info.TotalCacheSizeBytes)}");
+        Console.WriteLine($"Total Cache on Disk:  {FormatBytes(dedupTotalBytes)}");
         Console.ResetColor();
+        if (orphanPlan.Count > 0)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"Uninstalled Leftovers:{orphanPlan.Count} {(orphanPlan.Count == 1 ? "entry" : "entries")} ({FormatBytes(orphanPlan.TotalBytes)} reclaimable — run './run-cli.sh cleanup --dry-run')");
+            Console.ResetColor();
+        }
         Console.WriteLine($"Max Cache Cap:        {Shaderless.Core.SettingsManager.Load().EffectiveMaxCacheSizeGb} GB (configurable via './run-cli.sh settings --max-cache-gb <GB>')");
 
         Console.WriteLine($"Status:               {info.Status} {(info.StatusMessage != null ? $"({info.StatusMessage})" : "")}");
+        if (info.RebootRequired)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"\n[REBOOT REQUIRED] {info.RebootReason ?? "GPU driver updated on disk — reboot Linux before compiling shaders."}");
+            Console.ResetColor();
+        }
 
         string? replayer = FossilizeLocator.FindFossilizeReplay();
         Console.WriteLine($"Pipeline Replayer:    {(replayer != null ? $"Found ({replayer})" : "Not found in system")}");
+
+        Shaderless.Core.Codecs.NativeCodecs.EnsureInitialized();
+        Console.WriteLine($"Native Codecs:        {Shaderless.Core.Codecs.NativeCodecs.GetStatusSummary()}");
 
         Console.WriteLine("\nRecommended Environment Variables:");
         Console.ForegroundColor = ConsoleColor.DarkGray;
@@ -271,7 +334,11 @@ class Program
             {
                 onlyNeedsCompile = true;
             }
-            else if (Enum.TryParse<GameSource>(arg, ignoreCase: true, out var directSource) && searchParts.Count == 0 && !sourceFilter.HasValue)
+            else if (!int.TryParse(arg, out _) &&
+                     Enum.TryParse<GameSource>(arg, ignoreCase: true, out var directSource) &&
+                     Enum.IsDefined(directSource) &&
+                     searchParts.Count == 0 &&
+                     !sourceFilter.HasValue)
             {
                 sourceFilter = directSource;
             }
@@ -284,7 +351,41 @@ class Program
         string? searchQuery = searchParts.Count > 0 ? string.Join(' ', searchParts) : null;
 
         Console.WriteLine("Scanning game libraries (Steam, Heroic, Lutris — Native & Flatpak)...");
-        var allGames = await manager.ScanAllGamesAsync(backend);
+        var driverInfo = await backend.GetDriverInfoAsync();
+        var allGames = await manager.ScanAllGamesAsync(backend, preloadedDriverInfo: driverInfo);
+
+        if (driverInfo.RebootRequired)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"\n[REBOOT REQUIRED] {driverInfo.RebootReason ?? "GPU driver updated on disk — reboot Linux before compiling shaders."}");
+            Console.ResetColor();
+        }
+        else
+        {
+            var driverStaleGames = allGames
+                .Where(g => g.State == CacheState.Outdated && DriverFingerprint.IsDriverOrGpuStaleReason(g.StaleReason))
+                .ToList();
+            if (driverStaleGames.Count > 0)
+            {
+                var prevVers = driverStaleGames
+                    .Where(g => !string.IsNullOrWhiteSpace(g.CompiledDriverVersion))
+                    .Select(g => g.CompiledDriverVersion!)
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(v => v, StringComparer.Ordinal)
+                    .ToList();
+                string vendor = driverInfo.DriverName.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
+                    ? "NVIDIA driver"
+                    : (driverInfo.DriverName.Contains("Mesa", StringComparison.OrdinalIgnoreCase) ? "Mesa driver" : "GPU driver");
+                string trans = prevVers.Count == 1 && prevVers[0] != driverInfo.DriverVersion
+                    ? $" {prevVers[0]} -> {driverInfo.DriverVersion}"
+                    : $" to {driverInfo.DriverVersion}";
+                string word = driverStaleGames.Count == 1 ? "1 compiled game needs" : $"{driverStaleGames.Count} compiled games need";
+
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine($"\n[DRIVER UPDATED] {vendor} updated{trans} — {word} a rebuild. Run './run-cli.sh compile --all-stale'");
+                Console.ResetColor();
+            }
+        }
 
         if (allGames.Count == 0)
         {
@@ -311,25 +412,33 @@ class Program
         foreach (var g in games)
         {
             bool isPartialCached = g.State == CacheState.Cached && !string.IsNullOrEmpty(g.CompileNote);
-            var color = (g.State == CacheState.Cached && !isPartialCached) ? ConsoleColor.Green : ConsoleColor.Yellow;
+            var color = (g.State == CacheState.Cached && !isPartialCached && !g.IsStoppedPartial) ? ConsoleColor.Green : ConsoleColor.Yellow;
             Console.ForegroundColor = color;
             string cacheStr = g.CacheSizeBytes > 0 ? FormatBytes(g.CacheSizeBytes) : "0 B";
             string srcLabel = g.IsFlatpak ? $"{g.Source} (FP)" : g.Source.ToString();
-            string statusLabel = g.State == CacheState.Outdated
-                ? (!string.IsNullOrEmpty(g.StaleReason) ? $"Stale ({g.StaleReason})" : "Stale")
-                : (g.State == CacheState.NeedsCompilation && g.NeedsRecordingFirst)
-                    ? "Needs Recording"
-                    : isPartialCached
-                        ? "Cached (Partial)"
-                        : g.State.ToString();
+            int knownTotal = g.PlannedShadersCount > 0 ? g.PlannedShadersCount : g.TotalShadersEstimated;
+            string statusLabel = g.IsStoppedPartial
+                ? (knownTotal > 0 ? $"Stopped ({g.CompiledShadersCount:N0}/{knownTotal:N0})" : "Stopped (Partial)")
+                : g.State == CacheState.Outdated
+                    ? (!string.IsNullOrEmpty(g.StaleReason) ? $"Stale ({g.StaleReason})" : "Stale")
+                    : (g.State == CacheState.NeedsCompilation && g.NeedsRecordingFirst)
+                        ? "Needs Recording"
+                        : isPartialCached
+                            ? "Cached (Partial)"
+                            : g.State.ToString();
             string recLabel = g.RecordedPsos > 0 ? g.RecordedPsos.ToString("N0") : "-";
+            string shadersLabel = g.PlannedShadersCount > 0
+                ? g.PlannedShadersCount.ToString("N0")
+                : (g.State == CacheState.Cached && g.CompiledShadersCount > 0
+                    ? g.CompiledShadersCount.ToString("N0")
+                    : $"~{g.TotalShadersEstimated:N0}");
             Console.WriteLine(string.Format("{0,-15} {1,-28} {2,-14} {3,-22} {4,-10} {5,-10} {6,-12}",
                 srcLabel,
                 Truncate(g.Name, 26),
                 g.Engine,
                 Truncate(statusLabel, 21),
                 recLabel,
-                $"~{g.TotalShadersEstimated:N0}",
+                shadersLabel,
                 cacheStr));
             Console.ResetColor();
         }
@@ -529,17 +638,43 @@ class Program
             return 1;
         }
 
+        string shaderSummary = game.PlannedShadersCount > 0
+            ? $"Planned Shaders: {game.PlannedShadersCount:N0}"
+            : $"Estimated Shaders: ~{game.TotalShadersEstimated:N0}";
         Console.WriteLine($"Preparing pre-compilation for: {game.Name} ({game.SourceLabel}, ID: {game.Id}){(recordedOnly ? " [Recorded Only]" : "")}");
-        Console.WriteLine($"Engine: {game.Engine} | Estimated Shaders: {game.TotalShadersEstimated:N0} | Recorded PSOs: {game.RecordedPsos:N0}");
+        Console.WriteLine($"Engine: {game.Engine} | {shaderSummary} | Recorded PSOs: {game.RecordedPsos:N0}");
         Console.WriteLine($"Game Directory: {game.InstallPath}\n");
+
+        using var cts = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            Console.WriteLine("\nStopping compilation cleanly and saving completed batches…");
+            try { cts.Cancel(); } catch { }
+        };
+        Console.CancelKeyPress += cancelHandler;
 
         var coordinator = new ShaderCompilerCoordinator(manager, backend);
         CompilationProgress? lastProgress = null;
 
-        await foreach (var progress in coordinator.CompileGameShadersAsync(game, recordedOnly: recordedOnly))
+        try
         {
-            lastProgress = progress;
-            RenderProgressBar(progress.Percentage, progress.ProcessedShaders, progress.TotalShaders, progress.CurrentAction);
+            await foreach (var progress in coordinator.CompileGameShadersAsync(game, cts.Token, recordedOnly: recordedOnly))
+            {
+                lastProgress = progress;
+                RenderProgressBar(progress.Percentage, progress.ProcessedShaders, progress.TotalShaders, progress.CurrentAction);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"\n\nStopped compilation for '{game.Name}'. Completed shader batches were saved — run './run-cli.sh compile {game.Id}' to resume.\n");
+            Console.ResetColor();
+            return 130;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
         }
 
         if (lastProgress?.Failed == true)
@@ -566,12 +701,44 @@ class Program
         return 0;
     }
 
-    static async Task<int> CompileAllGamesAsync(GameManager manager, IDriverBackend backend, CancellationToken cancellationToken = default)
+    static async Task<int> CompileAllGamesAsync(GameManager manager, IDriverBackend backend, bool staleOnly = false, CancellationToken cancellationToken = default)
     {
-        var games = await manager.ScanAllGamesAsync(backend, cancellationToken);
+        var driverInfo = await backend.GetDriverInfoAsync(cancellationToken);
+        if (driverInfo.RebootRequired)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"ERROR: {driverInfo.RebootReason ?? "GPU driver updated on disk — reboot Linux before compiling shaders."}");
+            Console.ResetColor();
+            return 1;
+        }
+
+        var games = await manager.ScanAllGamesAsync(backend, cancellationToken, preloadedDriverInfo: driverInfo);
+        if (staleOnly)
+        {
+            var staleGames = games
+                .Where(g => g.State == CacheState.Outdated && !g.NeedsRecordingFirst)
+                .ToList();
+
+            if (staleGames.Count == 0)
+            {
+                Console.ForegroundColor = ConsoleColor.Green;
+                Console.WriteLine("No stale games found — all compiled caches match your current GPU driver and Proton runtime.");
+                Console.ResetColor();
+                return 0;
+            }
+
+            Console.WriteLine($"Starting rebuild for {staleGames.Count} stale game(s)...\n");
+            foreach (var game in staleGames)
+            {
+                int rc = await CompileGameAsync(manager, backend, game.Id);
+                if (rc != 0) return rc;
+            }
+            return 0;
+        }
+
         var needsRec = games.Where(g => g.State == CacheState.NeedsCompilation && g.NeedsRecordingFirst).ToList();
         var uncompiled = games
-            .Where(g => (g.State != CacheState.Cached || g.NewRecordedPsos > 0) && !g.NeedsRecordingFirst)
+            .Where(g => (g.State != CacheState.Cached || g.IsStoppedPartial || g.NewRecordedPsos > 0) && !g.NeedsRecordingFirst)
             .ToList();
 
         if (needsRec.Count > 0)
@@ -611,12 +778,16 @@ class Program
             return 1;
         }
 
-        var (bytes, files, cachePath) = await backend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath);
+        var (bytes, files, cachePath) = await backend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath, game.InstallPath);
+        var (exeVkd3dBytes, exeVkd3dCount) = ProtonRunner.GetGameWorkingDirVkd3dCacheStats(game);
+        long totalBytes = bytes + exeVkd3dBytes;
+
         Console.WriteLine($"Target game:         {game.Name} ({game.SourceLabel}, ID: {game.Id})");
         Console.WriteLine($"Cache location:      {(string.IsNullOrEmpty(cachePath) ? "N/A" : cachePath)}");
-        Console.WriteLine($"Current cache size:  {FormatBytes(bytes)} ({files:N0} files)");
+        Console.WriteLine($"Current cache size:  {FormatBytes(totalBytes)} ({files + exeVkd3dCount:N0} files)");
+        Console.WriteLine("Gameplay recording:  Preserved (use './run-cli.sh reset <id|name>' for a full clean start)");
 
-        if (bytes == 0)
+        if (totalBytes == 0 && game.State == CacheState.NeedsCompilation && !game.IsStoppedPartial && string.IsNullOrEmpty(game.CompileNote))
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
             Console.WriteLine("Shader cache is already 0 B (empty). Nothing to clean.");
@@ -624,7 +795,7 @@ class Program
             return 0;
         }
 
-        Console.Write($"\nAre you sure you want to delete shader cache for '{game.Name}'? (y/N): ");
+        Console.Write($"\nAre you sure you want to delete compiled shader cache for '{game.Name}' (keeping recording)? (y/N): ");
         string? confirm = Console.ReadLine();
         if (confirm?.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) != true)
         {
@@ -632,30 +803,34 @@ class Program
             return 0;
         }
 
-        Console.WriteLine("Deleting shader cache...");
-        await backend.ClearGameCacheAsync(game.Id, game.Source, game.PrefixPath);
+        Console.WriteLine("Deleting compiled shader cache...");
+        await backend.ClearGameCacheAsync(game.Id, game.Source, game.PrefixPath, installPath: game.InstallPath);
+        ProtonRunner.RemoveGameWorkingDirVkd3dCaches(game);
 
         // Verify on disk
-        var (afterBytes, _, _) = await backend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath);
+        var (afterBytes, _, _) = await backend.GetGameCacheStatsAsync(game.Id, game.Source, game.PrefixPath, game.InstallPath);
         Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine($"\nSUCCESS: Shader cache for '{game.Name}' has been purged from disk!");
-        Console.WriteLine($"Space freed: {FormatBytes(bytes)}");
+        Console.WriteLine($"\nSUCCESS: Compiled shader cache for '{game.Name}' has been deleted (gameplay recording preserved)!");
+        Console.WriteLine($"Space freed: {FormatBytes(totalBytes)}");
         Console.WriteLine($"New state:   NeedsCompilation ({FormatBytes(afterBytes)})");
         Console.ResetColor();
         return 0;
     }
 
-    static async Task<int> ClearAllCachesAsync(IDriverBackend backend)
+    static async Task<int> ClearAllCachesAsync(GameManager manager, IDriverBackend backend)
     {
         var info = await backend.GetDriverInfoAsync();
-        Console.WriteLine($"Total cache detected on disk: {FormatBytes(info.TotalCacheSizeBytes)}");
+        var games = await manager.ScanAllGamesAsync(backend, preloadedDriverInfo: info);
+        long dedupTotal = ProtonRunner.ComputeTotalGpuCacheBytes(info, games);
+        Console.WriteLine($"Total cache detected on disk: {FormatBytes(dedupTotal)}");
         Console.WriteLine($"  - Global Driver Cache:      {FormatBytes(info.CacheSizeBytes)} ({info.ShaderCachePath})");
         if (info.SteamShaderCacheSizeBytes > 0)
         {
             Console.WriteLine($"  - Steam Game Shader Caches: {FormatBytes(info.SteamShaderCacheSizeBytes)}");
         }
+        Console.WriteLine("  - Gameplay Recordings:      Preserved");
 
-        Console.Write("\nAre you sure you want to purge ALL GPU driver and Steam game shader caches? (y/N): ");
+        Console.Write("\nAre you sure you want to purge ALL GPU driver and game shader caches (recordings are kept)? (y/N): ");
         string? confirm = Console.ReadLine();
         if (confirm?.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) != true)
         {
@@ -664,12 +839,176 @@ class Program
         }
 
         Console.WriteLine("Purging all driver and game shader caches from disk...");
+        foreach (var g in games)
+        {
+            if (g.Source != GameSource.Steam)
+            {
+                try { await backend.ClearGameCacheAsync(g.Id, g.Source, g.PrefixPath, installPath: g.InstallPath); } catch { }
+            }
+            ProtonRunner.RemoveGameWorkingDirVkd3dCaches(g);
+        }
         await backend.ClearAllCachesAsync();
 
         var afterInfo = await backend.GetDriverInfoAsync();
         Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine($"\nSUCCESS: All shader caches successfully purged from disk!");
+        Console.WriteLine($"\nSUCCESS: All compiled shader caches purged from disk (gameplay recordings preserved)!");
         Console.WriteLine($"Remaining cache size: {FormatBytes(afterInfo.TotalCacheSizeBytes)}");
+        Console.ResetColor();
+        return 0;
+    }
+
+    static async Task<int> ResetGameCommandAsync(GameManager manager, IDriverBackend backend, string targetQuery, bool autoYes)
+    {
+        var games = await manager.ScanAllGamesAsync(backend);
+        var game = MatchGame(games, targetQuery);
+
+        if (game == null)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"Game matching '{targetQuery}' was not found in installed libraries.");
+            Console.ResetColor();
+            return 1;
+        }
+
+        if (ProtonRunner.IsGameRunning(game))
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"ERROR: '{game.Name}' is currently running. Close the game before resetting its Shaderless data.");
+            Console.ResetColor();
+            return 1;
+        }
+
+        var inspection = await GameDataCleaner.InspectResetGameAsync(game, backend);
+        Console.WriteLine($"Reset Game (Clean Start): {game.Name} ({game.SourceLabel}, ID: {game.Id})");
+        Console.WriteLine($"  Compiled shader cache: {FormatBytes(inspection.CompiledCacheBytes)}");
+        Console.WriteLine($"  Gameplay recording:    {FormatBytes(inspection.RecordingBytes)} ({inspection.RecordedPsos:N0} recorded PSOs)");
+        Console.WriteLine($"  Working plan/temp dir: {FormatBytes(inspection.WorkDirBytes)}");
+        Console.WriteLine($"  Metadata & notes:      {FormatBytes(inspection.MetadataBytes)}");
+        Console.WriteLine($"  Recorder status:       Kept as {(inspection.RecorderArmed ? "Armed (d3d12.dll stays installed)" : "Off")}");
+        Console.WriteLine($"  Total to reclaim:      {FormatBytes(inspection.TotalBytes)}");
+
+        if (!autoYes)
+        {
+            Console.Write($"\nReset all Shaderless data for '{game.Name}' (cache + recording + work plan)? (y/N): ");
+            string? confirm = Console.ReadLine();
+            if (confirm?.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) != true)
+            {
+                Console.WriteLine("Operation cancelled.");
+                return 0;
+            }
+        }
+
+        Console.WriteLine("Resetting game data...");
+        var cleared = await GameDataCleaner.ResetGameAsync(game, backend);
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"\nSUCCESS: '{game.Name}' reset cleanly (reclaimed {FormatBytes(cleared.TotalBytes)}).");
+        Console.WriteLine($"Recorder remains {(cleared.RecorderArmed ? "Armed" : "Off")}.");
+        Console.ResetColor();
+        return 0;
+    }
+
+    static async Task<int> CleanupUninstalledCommandAsync(GameManager manager, IDriverBackend backend, string[] subArgs)
+    {
+        bool dryRun = subArgs.Any(a => a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase) || a.Equals("-n", StringComparison.OrdinalIgnoreCase));
+        bool autoYes = subArgs.Any(a => a.Equals("--yes", StringComparison.OrdinalIgnoreCase) || a.Equals("-y", StringComparison.OrdinalIgnoreCase));
+        bool includeCompatData = subArgs.Any(a => a.Equals("--include-compatdata", StringComparison.OrdinalIgnoreCase));
+
+        Console.WriteLine("Scanning installed libraries and orphaned uninstalled game directories...");
+        var games = await manager.ScanAllGamesAsync(backend);
+        var plan = await GameDataCleaner.ScanOrphanedGamesAsync(games, includeCompatData: includeCompatData);
+
+        if (plan.Count == 0)
+        {
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine("\nNo uninstalled game shader caches or Shaderless leftovers found (0 B reclaimable).\n");
+            Console.ResetColor();
+            return 0;
+        }
+
+        Console.WriteLine($"\nFound {plan.Count} uninstalled game {(plan.Count == 1 ? "entry" : "entries")} ({FormatBytes(plan.TotalBytes)} reclaimable):\n");
+        if (includeCompatData)
+        {
+            Console.WriteLine(string.Format("{0,-28} {1,-10} {2,12} {3,12} {4,12} {5,12} {6,12}",
+                "Game", "Source", "ShaderCache", "GameFolder", "Shaderless", "Compatdata", "Total"));
+            Console.WriteLine(new string('-', 104));
+        }
+        else
+        {
+            Console.WriteLine(string.Format("{0,-30} {1,-10} {2,12} {3,12} {4,12} {5,12}",
+                "Game", "Source", "ShaderCache", "GameFolder", "Shaderless", "Total"));
+            Console.WriteLine(new string('-', 94));
+        }
+
+        foreach (var e in plan.Entries)
+        {
+            long total = e.TotalBytes(includeCompatData);
+            if (includeCompatData)
+            {
+                Console.WriteLine(string.Format("{0,-28} {1,-10} {2,12} {3,12} {4,12} {5,12} {6,12}",
+                    Truncate(e.DisplayName, 27),
+                    Truncate(e.SourceLabel, 9),
+                    e.ShaderCacheBytes > 0 ? FormatBytes(e.ShaderCacheBytes) : "-",
+                    e.GameFolderResidueBytes > 0 ? FormatBytes(e.GameFolderResidueBytes) : "-",
+                    e.ShaderlessDataBytes > 0 ? FormatBytes(e.ShaderlessDataBytes) : "-",
+                    e.CompatDataBytes > 0 ? FormatBytes(e.CompatDataBytes) : "-",
+                    FormatBytes(total)));
+            }
+            else
+            {
+                Console.WriteLine(string.Format("{0,-30} {1,-10} {2,12} {3,12} {4,12} {5,12}",
+                    Truncate(e.DisplayName, 29),
+                    Truncate(e.SourceLabel, 9),
+                    e.ShaderCacheBytes > 0 ? FormatBytes(e.ShaderCacheBytes) : "-",
+                    e.GameFolderResidueBytes > 0 ? FormatBytes(e.GameFolderResidueBytes) : "-",
+                    e.ShaderlessDataBytes > 0 ? FormatBytes(e.ShaderlessDataBytes) : "-",
+                    FormatBytes(total)));
+            }
+        }
+
+        Console.WriteLine();
+        if (!includeCompatData)
+        {
+            long skippedCompat = plan.Entries.Sum(e => e.CompatDataBytes);
+            if (skippedCompat > 0)
+            {
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine($"Note: {FormatBytes(skippedCompat)} of orphaned Steam compatdata prefixes are excluded by default to protect local save files.");
+                Console.WriteLine("      Pass '--include-compatdata' only if you are certain no local saves remain there.");
+                Console.ResetColor();
+            }
+        }
+
+        if (dryRun)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine($"Dry run complete — no files were deleted. Total reclaimable: {FormatBytes(plan.TotalBytes)}.");
+            Console.WriteLine("Run './run-cli.sh cleanup' (or Settings -> Clean Up in the GUI) to delete these leftovers.\n");
+            Console.ResetColor();
+            return 0;
+        }
+
+        if (includeCompatData)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine("WARNING: --include-compatdata is enabled. Orphaned Steam Wine/Proton prefixes may contain non-cloud local save files!");
+            Console.ResetColor();
+        }
+
+        if (!autoYes)
+        {
+            Console.Write($"Delete uninstalled game leftovers ({plan.Count} entries, {FormatBytes(plan.TotalBytes)})? (y/N): ");
+            string? confirm = Console.ReadLine();
+            if (confirm?.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) != true)
+            {
+                Console.WriteLine("Operation cancelled.");
+                return 0;
+            }
+        }
+
+        Console.WriteLine("Cleaning uninstalled game leftovers...");
+        var (cleaned, freed) = await GameDataCleaner.CleanOrphanedGamesAsync(plan, includeCompatData: includeCompatData);
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"\nSUCCESS: Cleaned {cleaned} uninstalled game {(cleaned == 1 ? "entry" : "entries")} and reclaimed {FormatBytes(freed)}.\n");
         Console.ResetColor();
         return 0;
     }
@@ -677,8 +1016,8 @@ class Program
     static async Task<int> ClearCacheInteractiveAsync(GameManager manager, IDriverBackend backend)
     {
         Console.WriteLine("Select cache purge option:");
-        Console.WriteLine("  1) Clear ALL GPU driver and Steam game shader caches");
-        Console.WriteLine("  2) Clear shader cache for a specific game");
+        Console.WriteLine("  1) Clear ALL GPU driver and game shader caches (keeps recordings)");
+        Console.WriteLine("  2) Clear shader cache for a specific game (keeps recording)");
         Console.WriteLine("  3) Clear only global driver cache");
         Console.WriteLine("  q) Cancel");
         Console.Write("\nEnter choice (1-3, q): ");
@@ -687,7 +1026,7 @@ class Program
         switch (choice)
         {
             case "1":
-                return await ClearAllCachesAsync(backend);
+                return await ClearAllCachesAsync(manager, backend);
             case "2":
                 Console.Write("Enter game name or App ID: ");
                 string? query = Console.ReadLine()?.Trim();

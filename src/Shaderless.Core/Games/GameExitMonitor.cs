@@ -8,11 +8,17 @@ namespace Shaderless.Core.Games;
 /// and optionally triggers an incremental compile when AutoCompileOnExit is enabled in Settings (default: OFF).</summary>
 public sealed class GameExitMonitor : IDisposable
 {
+    public const int DefaultMinFastAutoCompileDelta = 25;
+    public const int DefaultMinFullReplanAutoCompileDelta = 200;
+    public static readonly TimeSpan DefaultAutoCompileGraceDelay = TimeSpan.FromSeconds(12);
+
     private readonly Func<IReadOnlyList<GameInfo>> _getKnownGames;
     private readonly Func<GameInfo, CancellationToken, Task> _onGameReadyToCompile;
     private readonly Func<GameInfo, CancellationToken, Task>? _onGameExited;
     private readonly Func<IReadOnlyList<GameInfo>, CancellationToken, Task>? _onGamesStarted;
     private readonly Func<GameInfo, bool> _isGameRunning;
+    private readonly Func<GameInfo, bool>? _requiresFullArchivePass;
+    private readonly int _minDeltaForCachedGame;
     private readonly bool _hasCustomRunningCheck;
     private readonly HashSet<string> _runningGameIds = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _cts = new();
@@ -23,7 +29,9 @@ public sealed class GameExitMonitor : IDisposable
         Func<GameInfo, CancellationToken, Task> onGameReadyToCompile,
         Func<GameInfo, bool>? isGameRunning = null,
         Func<GameInfo, CancellationToken, Task>? onGameExited = null,
-        Func<IReadOnlyList<GameInfo>, CancellationToken, Task>? onGamesStarted = null)
+        Func<IReadOnlyList<GameInfo>, CancellationToken, Task>? onGamesStarted = null,
+        Func<GameInfo, bool>? requiresFullArchivePass = null,
+        int minDeltaForCachedGame = 0)
     {
         _getKnownGames = getKnownGames;
         _onGameReadyToCompile = onGameReadyToCompile;
@@ -31,14 +39,17 @@ public sealed class GameExitMonitor : IDisposable
         _isGameRunning = isGameRunning ?? (g => ProtonRunner.IsGameRunning(g));
         _onGameExited = onGameExited;
         _onGamesStarted = onGamesStarted;
+        _requiresFullArchivePass = requiresFullArchivePass;
+        _minDeltaForCachedGame = Math.Max(0, minDeltaForCachedGame);
     }
 
-    public void Start(TimeSpan? pollInterval = null, TimeSpan? settleDelay = null)
+    public void Start(TimeSpan? pollInterval = null, TimeSpan? settleDelay = null, TimeSpan? autoCompileGraceDelay = null)
     {
         if (_loopTask != null) return;
         var interval = pollInterval ?? TimeSpan.FromSeconds(3);
         var settle = settleDelay ?? TimeSpan.FromSeconds(3);
-        _loopTask = Task.Run(() => MonitorLoopAsync(interval, settle, _cts.Token));
+        var grace = autoCompileGraceDelay ?? (settleDelay.HasValue ? TimeSpan.Zero : DefaultAutoCompileGraceDelay);
+        _loopTask = Task.Run(() => MonitorLoopAsync(interval, settle, grace, _cts.Token));
     }
 
     /// <summary>Updates <paramref name="runningGameIds"/> with the current running state of <paramref name="games"/>
@@ -95,27 +106,50 @@ public sealed class GameExitMonitor : IDisposable
     /// <summary>Determines whether an exited game should trigger AutoCompileOnExit.
     /// Checks <see cref="RecorderManager.UnwarmedRecordedPsos"/> directly so auto-compile still triggers even if a
     /// concurrent UI scan already imported shaderless.db into recording.db (making <paramref name="newlyImported"/> 0)
-    /// and even when static UE5 warmed keys outnumber total recorded PSOs.</summary>
-    public static bool ShouldAutoCompileAfterExit(GameInfo exited, int newlyImported)
+    /// and even when static UE5 warmed keys outnumber total recorded PSOs.
+    /// When <paramref name="minDeltaForCachedGame"/> &gt; 0 or <paramref name="requiresFullArchivePass"/> is true on an
+    /// already-cached game, tiny deltas below threshold are deferred until more new pipelines accumulate.</summary>
+    public static bool ShouldAutoCompileAfterExit(
+        GameInfo exited,
+        int newlyImported,
+        int minDeltaForCachedGame = 0,
+        bool requiresFullArchivePass = false)
     {
         int totalRecorded = Math.Max(exited.RecordedPsos, RecorderManager.RecordedPsos(exited));
         if (exited.NeedsRecordingFirst && newlyImported <= 0 && totalRecorded <= 0)
             return false;
 
-        if (newlyImported > 0 || exited.State != CacheState.Cached)
+        if (exited.State != CacheState.Cached || exited.IsStoppedPartial)
             return true;
 
-        if (RecorderManager.UnwarmedRecordedPsos(exited) > 0)
-            return true;
+        int unwarmed = RecorderManager.UnwarmedRecordedPsos(exited);
+        int effectiveDelta = Math.Max(newlyImported, Math.Max(exited.NewRecordedPsos, unwarmed));
+        if (effectiveDelta <= 0)
+        {
+            var warmedKeys = RecorderManager.LoadWarmedKeys(exited.Id);
+            if (warmedKeys.Count == 0 && totalRecorded > 0)
+                effectiveDelta = totalRecorded;
+            else
+                return false;
+        }
 
-        var warmedKeys = RecorderManager.LoadWarmedKeys(exited.Id);
-        if (warmedKeys.Count == 0 && totalRecorded > 0)
-            return true;
+        int requiredMin = requiresFullArchivePass
+            ? Math.Max(minDeltaForCachedGame, DefaultMinFullReplanAutoCompileDelta)
+            : minDeltaForCachedGame;
 
-        return false;
+        return requiredMin <= 0 || effectiveDelta >= requiredMin;
     }
 
-    private async Task MonitorLoopAsync(TimeSpan pollInterval, TimeSpan settleDelay, CancellationToken ct)
+    private bool IsAnyGameRunning(IReadOnlyList<GameInfo> games)
+    {
+        if (_hasCustomRunningCheck)
+            return games.Any(g => { try { return _isGameRunning(g); } catch { return false; } });
+
+        var snapshot = ProtonRunner.CaptureRunningExeNames();
+        return games.Any(g => { try { return ProtonRunner.IsGameRunning(g, snapshot); } catch { return false; } });
+    }
+
+    private async Task MonitorLoopAsync(TimeSpan pollInterval, TimeSpan settleDelay, TimeSpan autoCompileGraceDelay, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -140,19 +174,11 @@ public sealed class GameExitMonitor : IDisposable
                 await Task.Delay(settleDelay, ct);
 
                 var latestGames = _getKnownGames();
-                if (_hasCustomRunningCheck)
-                {
-                    if (latestGames.Any(g => { try { return _isGameRunning(g); } catch { return false; } }))
-                        continue;
-                }
-                else
-                {
-                    var settleSnapshot = ProtonRunner.CaptureRunningExeNames();
-                    if (latestGames.Any(g => { try { return ProtonRunner.IsGameRunning(g, settleSnapshot); } catch { return false; } }))
-                        continue;
-                }
+                if (IsAnyGameRunning(latestGames))
+                    continue;
 
                 bool autoCompile = SettingsManager.Load().AutoCompileOnExit;
+                var candidatesForAutoCompile = new List<GameInfo>();
 
                 foreach (var exited in exitedGames)
                 {
@@ -166,19 +192,52 @@ public sealed class GameExitMonitor : IDisposable
                         int newlyImported = 0;
                         try { newlyImported = RecorderManager.Import(exited, _hasCustomRunningCheck ? _isGameRunning : null); } catch { }
 
+                        bool willAutoCompile = false;
                         if (autoCompile)
                         {
-                            if (ShouldAutoCompileAfterExit(exited, newlyImported))
+                            bool fullReplan = false;
+                            if (_requiresFullArchivePass != null)
                             {
-                                await _onGameReadyToCompile(exited, ct);
-                                continue;
+                                try { fullReplan = _requiresFullArchivePass(exited); } catch { }
                             }
+                            willAutoCompile = ShouldAutoCompileAfterExit(exited, newlyImported, _minDeltaForCachedGame, fullReplan);
                         }
 
-                        if (_onGameExited != null)
+                        if (willAutoCompile)
+                        {
+                            candidatesForAutoCompile.Add(exited);
+                            // When a grace period is configured, immediately refresh UI state first so newly recorded PSOs appear right away
+                            if (autoCompileGraceDelay > TimeSpan.Zero && _onGameExited != null)
+                            {
+                                await _onGameExited(exited, ct);
+                            }
+                        }
+                        else if (_onGameExited != null)
                         {
                             await _onGameExited(exited, ct);
                         }
+                    }
+                    catch { }
+                }
+
+                if (candidatesForAutoCompile.Count == 0)
+                    continue;
+
+                if (autoCompileGraceDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(autoCompileGraceDelay, ct);
+                    if (IsAnyGameRunning(_getKnownGames()))
+                        continue;
+                }
+
+                foreach (var target in candidatesForAutoCompile)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    try
+                    {
+                        if (_isGameRunning(target) || IsAnyGameRunning(_getKnownGames()))
+                            break;
+                        await _onGameReadyToCompile(target, ct);
                     }
                     catch { }
                 }
